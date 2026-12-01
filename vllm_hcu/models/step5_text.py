@@ -1597,19 +1597,22 @@ class Step5Attention(nn.Module):
             if attn_output[0].dtype == torch.int8:
                 # Only metadata is read from input; the explicit pair owns
                 # the payload/scale and the provider retains BF16 output.
+                if getattr(self, "_owner_projection_group", None) is not None:
+                    return torch.ops.vllm.step5_int8_projection_rs.default(*attn_output, self.o_proj.weight,
+                                              self.o_proj.weight_scale, *self._owner_projection_group)
                 output, _ = self.o_proj._forward_with_hcu_quanted(
                     attn_output[0], attn_output
                 )
-                return output
+                return self._finish_projection(output)
             output, _ = self.o_proj(attn_output)
-            return output
+            return self._finish_projection(output)
         if self.fused_gate and extra_dims is not None:
             output, _ = self.o_proj(
                 _get_step5_swa_fused().gate_quant(
                     attn_output.view(-1, attn_output.shape[-1]), extra_dims
                 )
             )
-            return output
+            return self._finish_projection(output)
         # Inductor keeps sigmoid in FP32 through the multiply; eager PyTorch
         # rounds the sigmoid tensor to BF16 first. Preserve each path's ABI.
         if (
@@ -1626,10 +1629,13 @@ class Step5Attention(nn.Module):
                 quantized = gate_quant_int8(attn_output, extra_dims)
                 # The prequantized contract skips another input quantizer.
                 # Keep RowParallelLinear's bias, TP reduction and return ABI.
+                if getattr(self, "_owner_projection_group", None) is not None:
+                    return torch.ops.vllm.step5_int8_projection_rs.default(*quantized, self.o_proj.weight,
+                                              self.o_proj.weight_scale, *self._owner_projection_group)
                 output, _ = self.o_proj._forward_with_hcu_quanted(
                     attn_output, quantized
                 )
-                return output
+                return self._finish_projection(output)
         if self.use_head_wise_attn_gate:
             if extra_dims is None:
                 extra_dims, _ = self.g_proj(hidden_states)
@@ -1639,7 +1645,15 @@ class Step5Attention(nn.Module):
             )
             attn_output = output.view(*attn_output.shape)
         output, _ = self.o_proj(attn_output)
-        return output
+        return self._finish_projection(output)
+
+    def _finish_projection(self, output):
+        group = getattr(self, "_owner_projection_group", None)
+        if group is None:
+            return output
+        from vllm_hcu.model_executor.layers.fused_moe.step5_replicated_shared import attention_rs_op
+        return attention_rs_op()(output, *group)
+
 
 
 def _step5_moe_reduce_policy(tp_size: int, dp_size: int) -> tuple[bool, bool]:
@@ -2134,6 +2148,14 @@ class Step5DecoderLayer(nn.Module):
             finish_owner_op()
             from vllm_hcu.model_executor.layers.fused_moe.step5_shared_fabric import initialize_shared_fabric
             initialize_shared_fabric(self.tp_group)
+            if (self.tp_group._step5_shared_fabric is not None
+                    and self.self_attn.int8_gate_quant
+                    and self.self_attn.o_proj.bias is None):
+                from vllm_hcu.model_executor.layers.fused_moe.step5_replicated_shared import projection_rs_op
+                projection_rs_op()
+                self.self_attn._owner_projection_group = (
+                    self.tp_group.world_size, self.tp_group.unique_name)
+
         self.input_layernorm = _fp32_gemma_rms_norm(
             config.hidden_size, config.rms_norm_eps
         )
@@ -2269,9 +2291,10 @@ class Step5DecoderLayer(nn.Module):
                 attention_rs_op, owner_residual,
             )
             group = get_tp_group()
-            hidden_states = attention_rs_op()(
-                hidden_states, group.world_size, group.unique_name,
-            )
+            if getattr(self.self_attn, "_owner_projection_group", None) is None:
+                hidden_states = attention_rs_op()(
+                    hidden_states, group.world_size, group.unique_name,
+                )
             residual = owner_residual(residual, group.world_size, group.rank_in_group)
 
         shared_quanted = None

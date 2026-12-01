@@ -370,7 +370,9 @@ def _ll_shared_routed_partial(shared, routed, out, N: tl.constexpr,
                               LOCAL_N: tl.constexpr, H: tl.constexpr,
                               TP: tl.constexpr, RANK: tl.constexpr,
                               BLOCK: tl.constexpr, COUNTERS=None,
-                              RESET_COUNTERS: tl.constexpr = False):
+                              RESET_COUNTERS: tl.constexpr = False, RESIDUAL=None,
+                              RES_ROW_STRIDE: tl.constexpr = 0,
+                              RES_COL_STRIDE: tl.constexpr = 1):
     if RESET_COUNTERS and tl.program_id(0) == 0:
         tl.store(COUNTERS, 0)
         tl.store(COUNTERS + 1, 0)
@@ -380,7 +382,11 @@ def _ll_shared_routed_partial(shared, routed, out, N: tl.constexpr,
     local_offset = offsets - RANK * LOCAL_N * H
     owner = (row >= RANK * LOCAL_N) & (row < (RANK + 1) * LOCAL_N)
     routed_value = tl.load(routed + local_offset, mask=owner, other=0.).to(tl.float32)
-    tl.store(out + offsets, shared_value + routed_value, mask=row < TP * LOCAL_N)
+    value = shared_value + routed_value
+    if RESIDUAL is not None:
+        residual_offset = row * RES_ROW_STRIDE + (offsets % H) * RES_COL_STRIDE
+        value += tl.load(RESIDUAL + residual_offset, mask=row < N, other=0.).to(tl.float32)
+    tl.store(out + offsets, value, mask=row < TP * LOCAL_N)
 
 
 def restore_ll_shared_and_routed(shared, routed, tp_group):

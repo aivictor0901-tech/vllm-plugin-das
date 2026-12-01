@@ -68,27 +68,20 @@ def router_bias_topk_kernel(
     # Triton vector lengths must be powers of two, while the model's top-k
     # need not be. Keep selecting TOPK experts and mask the padded lanes below.
     BLOCK_TOPK: tl.constexpr = triton.next_power_of_2(TOPK)
-    weights = tl.zeros((BLOCK_TOPK,), dtype=tl.float32)
     indices = tl.zeros((BLOCK_TOPK,), dtype=tl.int32)
     weight_sum = 0.0
     topk_offsets = tl.arange(0, BLOCK_TOPK)
 
     for k in tl.static_range(TOPK):
-        max_score, max_index = tl.max(scores, axis=0, return_indices=True)
-        max_index = max_index.to(tl.int32)
-
-        selected_gating = tl.load(
-            gating_ptr + pid * stride_gm + max_index, mask=True, other=0
-        ).to(tl.float32)
-        selected_prob = tl.sigmoid(selected_gating)
-
-        weights = tl.where(topk_offsets == k, selected_prob, weights)
+        _, max_index = tl.max(scores, axis=0, return_indices=True)
         indices = tl.where(topk_offsets == k, max_index, indices)
-
-        weight_sum += selected_prob
         scores = tl.where(offs_e == max_index, -float("inf"), scores)
 
+    weights = tl.gather(gate_prob, indices, axis=0)
     if RENORM:
+        # Preserve the accumulation order of the original per-expert selection.
+        for k in tl.static_range(TOPK):
+            weight_sum += tl.sum(tl.where(topk_offsets == k, weights, 0.0), axis=0)
         weights = weights / (weight_sum + 1e-20)
 
     if ROUTED_SCALING_FACTOR != 1.0:

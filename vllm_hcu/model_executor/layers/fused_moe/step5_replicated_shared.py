@@ -165,7 +165,12 @@ def _finish_owner(shared: torch.Tensor, routed: torch.Tensor,
     from .step5_deepep import _ll_shared_routed_partial
     from .step5_ll_runtime import take_pending_counters, finish_pending_counter_reset
 
-    out = torch.empty(expected, dtype=torch.float32, device=shared.device)
+    from .step5_fabric_staged import gather_staged, staged_input
+    fabric = getattr(group, "_step5_shared_fabric", None)
+    can_stage = tp_size > 1 and callable(getattr(fabric, "_all_gather_tensors", None))
+    stage = staged_input(fabric, expected, torch.float32) if can_stage else None
+    use_stage = stage is not None and fabric.should_custom_ag(stage, 0)
+    out = stage if use_stage else torch.empty(expected, dtype=torch.float32, device=shared.device)
     counters = take_pending_counters(shared.device)
     if out.numel() or counters is not None:
         # Reuse the existing restore kernel and its verified counter lifecycle.
@@ -174,15 +179,18 @@ def _finish_owner(shared: torch.Tensor, routed: torch.Tensor,
         _ll_shared_routed_partial[(max(1, (out.numel() + 1023) // 1024),)](
             shared, routed, out, N=rows, LOCAL_N=rows, H=expected[1],
             TP=1, RANK=0, BLOCK=1024, COUNTERS=counters,
-            RESET_COUNTERS=counters is not None, num_warps=4,
+            RESET_COUNTERS=counters is not None, RESIDUAL=residual,
+            RES_ROW_STRIDE=residual.stride(0), RES_COL_STRIDE=residual.stride(1),
+            num_warps=4,
         )
     finish_pending_counter_reset()
-    out.add_(residual.float())
     if tp_size == 1 or not out.numel():
         return out[:num_tokens]
     # Gather AFTER the FP32 residual addition, so a second residual gather is
     # unnecessary and the next target layer sees the normal replicated input.
     fabric = getattr(group, "_step5_shared_fabric", None)
+    if use_stage:
+        return gather_staged(fabric, out)[:num_tokens]
     if fabric is not None and fabric.should_custom_ag(out, 0):
         return fabric.all_gather_unreg(out, dim=0)[:num_tokens]
     return group.all_gather(out, dim=0)[:num_tokens]
@@ -216,3 +224,49 @@ def finish_owner_op():
             fake_impl=_finish_owner_fake, mutates_args=[],
         )
         return torch.ops.vllm.step5_replicated_finish_owner.default
+
+def _projection_rs(
+    xq: torch.Tensor, xs: torch.Tensor, weight: torch.Tensor, ws: torch.Tensor,
+    tp_size: int, group_name: str,
+) -> torch.Tensor:
+    from lightop.gemm_ops import hipblaslt_w8a8_gemm
+    from .step5_fabric_staged import scatter_staged, staged_input
+    group = _tp_group(tp_size, group_name)
+    m, k = xq.shape
+    n = weight.shape[0]
+    dtype = torch.bfloat16
+    if not m:
+        return xq.new_empty((0, n), dtype=dtype)
+    fabric = getattr(group, "_step5_shared_fabric", None)
+    stage = staged_input(fabric, (m, n), dtype) if m % tp_size == 0 else None
+    scales = xs.reshape(m, 1).contiguous()
+    channels = ws.reshape(n, 1).contiguous()
+    xq, weight = xq.contiguous(), weight.contiguous()
+    if stage is not None and fabric.should_custom_rs(stage, 0):
+        out = stage.new_empty((m // tp_size, n))
+        torch.ops.lmslim.blaslt_w8a8_bf16_gemm(
+            weight, xq, channels, scales, stage, m, n, k, 1, "TN", None)
+        scatter_staged(fabric, stage, out)
+        return out
+    ok, projected = hipblaslt_w8a8_gemm(xq, weight, scales, channels, m, n, k, "NT", dtype)
+    if not ok:
+        raise RuntimeError("Step5 output projection failed")
+    return _attention_rs(projected, tp_size, group_name)
+
+
+def _projection_rs_fake(xq, xs, weight, ws, tp_size, group_name):
+    return xq.new_empty(((xq.shape[0] + tp_size - 1) // tp_size, weight.shape[0]),
+                        dtype=torch.bfloat16)
+
+
+@functools.lru_cache(maxsize=1)
+def projection_rs_op():
+    try:
+        return torch.ops.vllm.step5_int8_projection_rs.default
+    except AttributeError:
+        pass
+    from vllm.utils.torch_utils import direct_register_custom_op
+    direct_register_custom_op(
+        op_name="step5_int8_projection_rs", op_func=_projection_rs,
+        fake_impl=_projection_rs_fake, mutates_args=[])
+    return torch.ops.vllm.step5_int8_projection_rs.default
