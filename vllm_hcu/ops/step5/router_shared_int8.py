@@ -23,6 +23,7 @@ from triton.language.extra import libdevice
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
+from .router_bias import _router_bias_topk_row
 from .router_gemm import RSG_MAX_M
 
 RSG_INT8_MAX_M = RSG_MAX_M
@@ -369,12 +370,12 @@ direct_register_custom_op(
 )
 
 
-def _router_shared_int8_quant(
+def _project_router_shared_int8(
     x: torch.Tensor, w_router: torch.Tensor, w_gate_up: torch.Tensor,
     weight_scale: torch.Tensor, partials: torch.Tensor, counters: torch.Tensor,
     limit: float, xq: torch.Tensor | None = None, xs: torch.Tensor | None = None,
     router_tp_size: int = 1, router_tp_rank: int = 0,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor | None, int]:
     from lightop.quant import per_token_quant_int8
 
     m, k = x.shape
@@ -385,9 +386,7 @@ def _router_shared_int8_quant(
     owner_rows = triton.cdiv(m, router_tp_size)
     logits = x.new_empty((owner_rows, nr), dtype=torch.float32)
     if m == 0:
-        q = x.new_empty((m, width), dtype=torch.int8)
-        scale = x.new_empty((m, 1), dtype=torch.float32)
-        return logits, q, scale
+        return logits, xs, _BM
     if xq is None:
         xq, xs = per_token_quant_int8(x)
     bm = _shared_block_m(m, width, router_tp_size)
@@ -400,10 +399,77 @@ def _router_shared_int8_quant(
         DEFER_SHARED=True, ROUTER_TP_SIZE=router_tp_size, ROUTER_TP_RANK=router_tp_rank,
         num_warps=2 if bm == 16 else _WARPS, num_stages=_STAGES,
     )
+    return logits, xs, bm
+
+
+def _router_shared_int8_quant(
+    x: torch.Tensor, w_router: torch.Tensor, w_gate_up: torch.Tensor,
+    weight_scale: torch.Tensor, partials: torch.Tensor, counters: torch.Tensor,
+    limit: float, xq: torch.Tensor | None = None, xs: torch.Tensor | None = None,
+    router_tp_size: int = 1, router_tp_rank: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    logits, xs, bm = _project_router_shared_int8(
+        x, w_router, w_gate_up, weight_scale, partials, counters, limit, xq, xs,
+        router_tp_size, router_tp_rank,
+    )
+    if not x.shape[0]:
+        width = w_gate_up.shape[0] // 2
+        return logits, x.new_empty((0, width), dtype=torch.int8), x.new_empty((0, 1), dtype=torch.float32)
+    nr = w_router.shape[1]
     q, scale = torch.ops.vllm.step5_shared_int8_epilogue(
         partials, xs, weight_scale, nr, limit, bm,
     )
     return logits, q, scale
+
+
+@triton.jit
+def _shared_epilogue_and_packed_router_topk(
+    partials, xs, ws, q, scale, logits, bias, weights, ids,
+    M: tl.constexpr, I: tl.constexpr, NR: tl.constexpr, LIMIT: tl.constexpr,
+    BM: tl.constexpr, BN: tl.constexpr, SPLIT_K: tl.constexpr,
+    TOPK: tl.constexpr, RENORM: tl.constexpr, FACTOR: tl.constexpr,
+    static_map=None, MAP_STRIDE: tl.constexpr = 0,
+):
+    # The first axis identifies a token in both original kernels. The second
+    # selects work that can start as soon as the same joint projection completes.
+    if tl.program_id(1) == 0:
+        _shared_int8_wide_epilogue_kernel(
+            partials, xs, ws, q, scale, M, I, NR, LIMIT, True,
+            triton.next_power_of_2(I), BM, BN, SPLIT_K,
+        )
+    else:
+        _router_bias_topk_row(
+            logits, bias, weights, ids, NR, TOPK, NR, TOPK, RENORM, True,
+            triton.next_power_of_2(NR), FACTOR, -1, PACKED_SELECTION=True,
+            static_map=static_map, MAP_STRIDE=MAP_STRIDE,
+        )
+
+
+def router_shared_int8_selected(
+    x, router_weight, shared_weight, shared_scale, partials, counters, limit,
+    xq, xs, router_bias, topk, renormalize, factor, indices_dtype, static_map=None,
+):
+    """Return shared activation and routing pairs, applying a static map when supplied."""
+    rows, width = x.shape[0], shared_weight.shape[0] // 2
+    partials, counters = _router_shared_workspace(
+        x, xq, xs, router_weight.shape[1], width, (partials, counters), 1,
+    )
+    logits, xs, bm = _project_router_shared_int8(
+        x, router_weight, shared_weight, shared_scale, partials, counters, limit, xq, xs,
+    )
+    q = x.new_empty((rows, width), dtype=torch.int8)
+    scale = x.new_empty((rows, 1), dtype=torch.float32)
+    weights = x.new_empty((rows, topk), dtype=torch.float32)
+    ids = x.new_empty((rows, topk), dtype=indices_dtype)
+    if rows:
+        _shared_epilogue_and_packed_router_topk[(rows, 2)](
+            partials, xs, shared_scale, q, scale, logits, router_bias, weights, ids,
+            M=rows, I=width, NR=router_weight.shape[1], LIMIT=limit, BM=bm,
+            BN=_BN, SPLIT_K=_SPLIT_K, TOPK=topk, RENORM=renormalize, FACTOR=factor,
+            static_map=static_map, MAP_STRIDE=static_map.stride(0) if static_map is not None else 0,
+            num_warps=4, num_stages=1,
+        )
+    return q, scale, weights, ids
 
 
 def _router_shared_int8_quant_fake(
@@ -422,6 +488,34 @@ direct_register_custom_op(
     op_name="step5_router_shared_int8_quant", op_func=_router_shared_int8_quant,
     mutates_args=["partials", "counters"], fake_impl=_router_shared_int8_quant_fake,
 )
+
+
+def _router_shared_workspace(x, xq, xs, NR, I, workspace, router_tp_size):
+    if xq is not None and (
+        xq.shape != x.shape or xq.dtype != torch.int8
+        or xs is None or xs.shape != (x.shape[0], 1) or xs.dtype != torch.float32
+        or xq.device != x.device or xs.device != x.device
+        or not xq.is_contiguous() or not xs.is_contiguous()
+    ):
+        raise ValueError("invalid prequantized router/shared INT8 input")
+    if (xq is None) != (xs is None):
+        raise ValueError("prequantized router/shared input requires both payload and scale")
+    if workspace is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("prepare a private router/shared INT8 workspace before capture")
+        workspace = make_router_shared_int8_workspace(x.device, NR, I)
+    partials, counters = workspace
+    bm = _shared_block_m(x.shape[0], I, router_tp_size)
+    tiles = triton.cdiv(x.shape[0], bm) * (triton.cdiv(NR, _BN) + triton.cdiv(I, _BN))
+    if (
+        partials.dtype != torch.int32 or counters.dtype != torch.int32
+        or partials.device != x.device or counters.device != x.device
+        or not partials.is_contiguous() or not counters.is_contiguous()
+        or counters.numel() < tiles
+        or partials.numel() < _SPLIT_K * tiles * 2 * bm * _BN
+    ):
+        raise ValueError("invalid private router/shared INT8 workspace")
+    return partials, counters
 
 
 def router_shared_swiglustep_int8(
@@ -444,31 +538,8 @@ def router_shared_swiglustep_int8(
     if not usable_router_shared_int8(x, w_router, w_gate_up, weight_scale, limit):
         raise ValueError("unsupported Step5 router/shared INT8 dtype, layout or dimensions")
     xq, xs = (None, None) if x_and_scale_quanted is None else x_and_scale_quanted
-    if xq is not None and (
-        xq.shape != x.shape or xq.dtype != torch.int8
-        or xs is None or xs.shape != (x.shape[0], 1) or xs.dtype != torch.float32
-        or xq.device != x.device or xs.device != x.device
-        or not xq.is_contiguous() or not xs.is_contiguous()
-    ):
-        raise ValueError("invalid prequantized router/shared INT8 input")
-    if (xq is None) != (xs is None):
-        raise ValueError("prequantized router/shared input requires both payload and scale")
     NR, I = w_router.shape[1], w_gate_up.shape[0] // 2
-    if workspace is None:
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError("prepare a private router/shared INT8 workspace before capture")
-        workspace = make_router_shared_int8_workspace(x.device, NR, I)
-    partials, counters = workspace
-    bm = _shared_block_m(x.shape[0], I, router_tp_size)
-    tiles = triton.cdiv(x.shape[0], bm) * (triton.cdiv(NR, _BN) + triton.cdiv(I, _BN))
-    if (
-        partials.dtype != torch.int32 or counters.dtype != torch.int32
-        or partials.device != x.device or counters.device != x.device
-        or not partials.is_contiguous() or not counters.is_contiguous()
-        or counters.numel() < tiles
-        or partials.numel() < _SPLIT_K * tiles * 2 * bm * _BN
-    ):
-        raise ValueError("invalid private router/shared INT8 workspace")
+    partials, counters = _router_shared_workspace(x, xq, xs, NR, I, workspace, router_tp_size)
     if not quantized_output and (router_tp_size, router_tp_rank) != (1, 0):
         raise ValueError("sharded router logits require the quantized shared epilogue")
     if quantized_output:

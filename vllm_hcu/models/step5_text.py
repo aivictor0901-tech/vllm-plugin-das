@@ -1868,6 +1868,59 @@ class FusedMoEBlock(nn.Module):
             router_shared_op()
             self.experts._hcu_step5_ll_router_shared = self._ll_router_shared_eager
 
+        self._joint_shared_routing = (
+            self._step5_replicated_shared and getattr(self.gate, "_fused_shared_int8", False)
+            and self.share_expert._shared_output_int8
+            and self.share_expert.gate_up_proj.output_size_per_partition == 3072
+        )
+        if self._joint_shared_routing:
+            from vllm_hcu.model_executor.layers.fused_moe.step5_ll_runtime import shared_topk_op
+            shared_topk_op()
+            self.experts._hcu_step5_ll_shared_topk = self._ll_shared_topk_eager
+
+    def _ll_shared_topk_eager(self, x, xq, xs, topk, int64_ids):
+        from vllm.model_executor.layers.fused_moe.router.custom_routing_router import CustomRoutingRouter
+        from vllm_hcu.model_executor.layers.fused_moe.step5_replicated_shared import owner_execution
+        from vllm_hcu.ops.step5.router_shared_int8 import (
+            router_shared_int8_selected, usable_router_shared_int8,
+        )
+        router = self.experts.router
+        layer = self.share_expert.gate_up_proj
+        dtype = torch.int64 if int64_ids else torch.int32
+        # Only a committed load-only EPLB permutation can use column zero.
+        # Other EPLB modes need the router's replica selection or counters.
+        static_map = getattr(router.eplb_state, "_hcu_static_single_expert_map", None)
+        if (henvs.optional_custom_op_enabled() and type(router) is CustomRoutingRouter
+                and getattr(router.custom_routing_function, "func", None) is router_bias_func
+                and (router.eplb_state is None or (
+                    static_map is not None and static_map.device == x.device
+                    and static_map.shape == (self.gate.weight.shape[1],)
+                ))
+                and getattr(self.gate, "_rsg_int8_workspace", None) is not None
+                and router.capture_fn is None and router._routing_replay_out is None
+                and _can_fuse_int8_shared_expert(self.share_expert)
+                and self.share_expert.requires_main_stream_for_fused_activation(x)
+                and self.router_bias.is_contiguous() and self.router_bias.device == x.device
+                and 0 < topk <= self.gate.weight.shape[1] <= 1024
+                and usable_router_shared_int8(x, self.gate.weight, layer.weight,
+                                              layer.weight_scale, self.share_expert.limit)):
+            self.share_expert.fused_act = None
+            with owner_execution():
+                q, scale, weights, ids = router_shared_int8_selected(
+                    x, self.gate.weight, layer.weight, layer.weight_scale,
+                    *self.gate._rsg_int8_workspace, self.share_expert.limit,
+                    xq, xs, self.router_bias, topk, router.renormalize,
+                    self.routed_scaling_factor, dtype, static_map,
+                )
+                shared = self.share_expert.forward_fused_router_activation((q, scale))
+            return shared, weights, ids
+
+        shared, logits = self._ll_router_shared_eager(x, xq, xs)
+        weights, ids = router.select_experts(
+            x, logits, topk_indices_dtype=dtype,
+        )
+        return shared, weights, ids
+
     def _ll_router_shared_eager(self, full_input, xq=None, xs=None):
         """Keep shape-dependent dispatch inside the opaque runtime boundary."""
         quanted = None if xq is None else (xq, xs)
@@ -1939,6 +1992,19 @@ class FusedMoEBlock(nn.Module):
                 raise ValueError("Replicated shared MoE requires attention RS token owners")
             xq, xs = ((None, None) if shared_x_and_scale_quanted is None
                       else shared_x_and_scale_quanted)
+            if (self._joint_shared_routing and not self.experts._quant_method.is_monolithic
+                    and not self.experts.do_naive_dispatch_combine and self.experts.moe_config.pcp_size == 1):
+                dtype = self.experts._quant_method.topk_indices_dtype or torch.int32
+                if dtype in (torch.int32, torch.int64):
+                    shared, weights, indices = torch.ops.vllm.step5_ll_shared_topk.default(
+                        hidden_states, xq, xs, self.experts.layer_name,
+                        self.experts.router.top_k, dtype == torch.int64,
+                    )
+                    routed = self.experts(
+                        hidden_states=hidden_states, router_logits=None,
+                        topk_weights=weights, topk_ids=indices,
+                    )
+                    return shared, routed
             # tp_size=1 describes router output rows in this opaque op, not
             # the distributed group: all local rows need their own logits.
             shared, logits = torch.ops.vllm.step5_ll_router_shared.default(

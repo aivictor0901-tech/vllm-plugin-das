@@ -544,6 +544,13 @@ def apply_to_module(module) -> bool:
                 model_state.logical_to_physical_map.copy_(ordered)
             for layer in model.moe_layers:
                 layer_state = layer.eplb_state
+                # A committed zero-redundancy plan is a permutation. The
+                # load-only path disables recording and skips EPLB.step().
+                # Keep a view so in-place map updates remain visible to graphs.
+                if plan.num_redundant_experts == 0:
+                    layer_state._hcu_static_single_expert_map = (
+                        layer_state.logical_to_physical_map[:, 0]
+                    )
                 replica_count = layer_state.logical_replica_count
                 if not isinstance(replica_count, torch.Tensor):
                     raise ValueError(

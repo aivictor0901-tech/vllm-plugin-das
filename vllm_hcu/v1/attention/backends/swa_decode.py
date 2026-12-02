@@ -23,10 +23,7 @@ def _fp8e4m3_to_bf16(x):
     # covers subnormals); the generic conversion is far slower on this target.
     b = x.to(tl.uint8, bitcast=True).to(tl.uint32)
     f = (((b & 0x7F) << 20) | ((b & 0x80) << 24)).to(tl.float32, bitcast=True)
-    y = (f * 1.329227995784916e36).to(tl.bfloat16)
-    # Opaque identity: keeps the compiler from sinking the conversion past the
-    # shared-memory staging of the dot operand (byte-wise LDS reads are slow).
-    return tl.inline_asm_elementwise("", "=v,0", [y], dtype=tl.bfloat16, is_pure=False, pack=1)
+    return (f * 1.329227995784916e36).to(tl.bfloat16)
 
 
 @triton.jit

@@ -37,6 +37,28 @@ def router_shared_op():
     return torch.ops.vllm.step5_ll_router_shared.default
 
 
+def _shared_topk(x: torch.Tensor, xq: torch.Tensor | None,
+                 xs: torch.Tensor | None, layer_name: str,
+                 topk: int, int64_ids: bool) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    from .moe_runner import get_layer_from_name
+    layer = get_layer_from_name(layer_name)
+    return layer._hcu_step5_ll_shared_topk(x, xq, xs, topk, int64_ids)
+
+
+def _shared_topk_fake(x, xq, xs, layer_name, topk, int64_ids):
+    shape = (x.shape[0], topk)
+    return (torch.empty_like(x), x.new_empty(shape, dtype=torch.float32),
+            x.new_empty(shape, dtype=torch.int64 if int64_ids else torch.int32))
+
+
+@functools.lru_cache(maxsize=1)
+def shared_topk_op():
+    from vllm.utils.torch_utils import direct_register_custom_op
+    direct_register_custom_op(op_name="step5_ll_shared_topk", op_func=_shared_topk,
+                              fake_impl=_shared_topk_fake, mutates_args=[])
+    return torch.ops.vllm.step5_ll_shared_topk.default
+
+
 class _CounterAllocation(TorchDispatchMode):
     """Replace only the verified native single-element INT32 zero allocation."""
     def __init__(self, tensor):

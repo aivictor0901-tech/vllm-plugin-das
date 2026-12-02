@@ -21,16 +21,35 @@ from vllm.triton_utils import tl, triton
 _router_bias_topk_driver_launcher = get_driver_launcher("step5_router_bias_topk_cache")
 
 
-@triton.autotune(
-    configs=[
-        triton.Config({}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps in [1, 2, 4, 8]
-        for num_stages in [2, 3, 4, 5]
-    ],
-    key=["E", "TOPK"],
-)
 @triton.jit
-def router_bias_topk_kernel(
+def _repeated_router_argmax(scores, expert_ids, TOPK: tl.constexpr):
+    lanes = tl.arange(0, triton.next_power_of_2(TOPK))
+    selected = tl.full((triton.next_power_of_2(TOPK),), 0, tl.int32)
+    for k in tl.static_range(TOPK):
+        _, winner = tl.max(scores, axis=0, return_indices=True)
+        selected = tl.where(lanes == k, winner, selected)
+        scores = tl.where(expert_ids == winner, -float("inf"), scores)
+    return selected
+
+
+@triton.jit
+def _packed_router_topk(scores, expert_ids, TOPK: tl.constexpr, BLOCK_E: tl.constexpr):
+    if tl.max((scores != scores).to(tl.int32), axis=0):
+        selected = _repeated_router_argmax(scores, expert_ids, TOPK)
+    else:
+        # Ordered FP32 bits rank larger scores first. Ties prefer the smaller ID.
+        bits = tl.where(scores == 0.0, 0.0, scores).to(tl.uint32, bitcast=True)
+        score_key = bits ^ tl.where((bits >> 31) != 0, 0xffffffff, 0x80000000).to(tl.uint32)
+        key = (score_key.to(tl.uint64) << 32) | (BLOCK_E - 1 - expert_ids).to(tl.uint64)
+        best = tl.topk(key, triton.next_power_of_2(TOPK))
+        selected = BLOCK_E - 1 - (best & 0xffffffff).to(tl.int32)
+        # Repeated argmax returns expert zero once all remaining scores are -inf.
+        selected = tl.where((best >> 32) == 0x007fffff, 0, selected)
+    return selected
+
+
+@triton.jit
+def _router_bias_topk_row(
     gating_ptr,
     bias_ptr,
     out_w_ptr,
@@ -44,6 +63,8 @@ def router_bias_topk_kernel(
     BLOCK_E: tl.constexpr,
     ROUTED_SCALING_FACTOR: tl.constexpr,
     NAN_ROW_I_OUT: tl.constexpr,
+    PACKED_SELECTION: tl.constexpr = False,
+    static_map=None, MAP_STRIDE: tl.constexpr = 0,
 ):
     pid = tl.program_id(0)
 
@@ -68,14 +89,13 @@ def router_bias_topk_kernel(
     # Triton vector lengths must be powers of two, while the model's top-k
     # need not be. Keep selecting TOPK experts and mask the padded lanes below.
     BLOCK_TOPK: tl.constexpr = triton.next_power_of_2(TOPK)
-    indices = tl.zeros((BLOCK_TOPK,), dtype=tl.int32)
     weight_sum = 0.0
     topk_offsets = tl.arange(0, BLOCK_TOPK)
 
-    for k in tl.static_range(TOPK):
-        _, max_index = tl.max(scores, axis=0, return_indices=True)
-        indices = tl.where(topk_offsets == k, max_index, indices)
-        scores = tl.where(offs_e == max_index, -float("inf"), scores)
+    if PACKED_SELECTION and TOPK > 1:
+        indices = _packed_router_topk(scores, offs_e, TOPK, BLOCK_E)
+    else:
+        indices = _repeated_router_argmax(scores, offs_e, TOPK)
 
     weights = tl.gather(gate_prob, indices, axis=0)
     if RENORM:
@@ -92,11 +112,46 @@ def router_bias_topk_kernel(
         indices = tl.where(has_bad, NAN_ROW_I_OUT, indices)
 
     offsets = tl.arange(0, BLOCK_TOPK)
+    if static_map is not None:
+        valid = (offsets < TOPK) & (indices >= 0) & (indices < E)
+        indices = tl.load(static_map + tl.where(valid, indices, 0) * MAP_STRIDE,
+                          mask=valid, other=-1)
     tl.store(out_w_ptr + pid * stride_om + offsets, weights, mask=offsets < TOPK)
     # Triton casts the int32 expert ID to the output pointer's element type,
     # allowing the caller to request either int32 or int64 without a follow-up
     # tensor conversion.
     tl.store(out_i_ptr + pid * stride_om + offsets, indices, mask=offsets < TOPK)
+
+
+@triton.autotune(
+    configs=[
+        triton.Config({}, num_warps=num_warps, num_stages=num_stages)
+        for num_warps in [1, 2, 4, 8]
+        for num_stages in [2, 3, 4, 5]
+    ],
+    key=["E", "TOPK"],
+)
+@triton.jit
+def router_bias_topk_kernel(
+    gating_ptr,
+    bias_ptr,
+    out_w_ptr,
+    out_i_ptr,
+    stride_gm,
+    stride_om,
+    E: tl.constexpr,
+    TOPK: tl.constexpr,
+    RENORM: tl.constexpr,
+    CHECK_NAN: tl.constexpr,
+    BLOCK_E: tl.constexpr,
+    ROUTED_SCALING_FACTOR: tl.constexpr,
+    NAN_ROW_I_OUT: tl.constexpr,
+):
+    _router_bias_topk_row(
+        gating_ptr, bias_ptr, out_w_ptr, out_i_ptr, stride_gm, stride_om,
+        E, TOPK, RENORM, CHECK_NAN, BLOCK_E, ROUTED_SCALING_FACTOR, NAN_ROW_I_OUT,
+        False,
+    )
 
 
 def router_bias_triton_func(
