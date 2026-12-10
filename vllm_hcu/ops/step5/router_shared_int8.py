@@ -172,10 +172,15 @@ def make_router_shared_int8_workspace(
         raise ValueError("router and shared dimensions must be positive")
     max_m = max(RSG_INT8_MAX_M, _BM)
     tiles = triton.cdiv(max_m, _BM) * (triton.cdiv(NR, _BN) + triton.cdiv(I, _BN))
+    counter_tiles = tiles
+    if I == 1536 and os.getenv("HCU_STEP5_ROUTER_SHARED_BN32", "0") == "1":
+        # The selected small-row path has more, narrower N tiles. Its
+        # partials fit the existing BM32 allocation; reserve its counters.
+        counter_tiles = max(tiles, triton.cdiv(NR, 32) + triton.cdiv(I, 32))
     return (
         torch.empty(_SPLIT_K * tiles * 2 * _BM * _BN,
                     device=device, dtype=torch.int32),
-        torch.zeros(tiles, device=device, dtype=torch.int32),
+        torch.zeros(counter_tiles, device=device, dtype=torch.int32),
     )
 
 
@@ -374,7 +379,7 @@ def _project_router_shared_int8(
     x: torch.Tensor, w_router: torch.Tensor, w_gate_up: torch.Tensor,
     weight_scale: torch.Tensor, partials: torch.Tensor, counters: torch.Tensor,
     limit: float, xq: torch.Tensor | None = None, xs: torch.Tensor | None = None,
-    router_tp_size: int = 1, router_tp_rank: int = 0,
+    router_tp_size: int = 1, router_tp_rank: int = 0, block_n: int = _BN,
 ) -> tuple[torch.Tensor, torch.Tensor | None, int]:
     from lightop.quant import per_token_quant_int8
 
@@ -390,12 +395,12 @@ def _project_router_shared_int8(
     if xq is None:
         xq, xs = per_token_quant_int8(x)
     bm = _shared_block_m(m, width, router_tp_size)
-    tiles = (triton.cdiv(owner_rows, bm) * triton.cdiv(nr, _BN)
-             + triton.cdiv(m, bm) * triton.cdiv(width, _BN))
+    tiles = (triton.cdiv(owner_rows, bm) * triton.cdiv(nr, block_n)
+             + triton.cdiv(m, bm) * triton.cdiv(width, block_n))
     _router_shared_int8_kernel[(tiles, _SPLIT_K)](
         x, xq, xs, w_router, w_gate_up, weight_scale,
         logits, x, partials, counters, m, k, x.stride(0), w_router.stride(0),
-        NR=nr, I=width, LIMIT=limit, BM=bm, BN=_BN, BK=_BK, SPLIT_K=_SPLIT_K,
+        NR=nr, I=width, LIMIT=limit, BM=bm, BN=block_n, BK=_BK, SPLIT_K=_SPLIT_K,
         DEFER_SHARED=True, ROUTER_TP_SIZE=router_tp_size, ROUTER_TP_RANK=router_tp_rank,
         num_warps=2 if bm == 16 else _WARPS, num_stages=_STAGES,
     )
@@ -451,11 +456,14 @@ def router_shared_int8_selected(
 ):
     """Return shared activation and routing pairs, applying a static map when supplied."""
     rows, width = x.shape[0], shared_weight.shape[0] // 2
+    bm = _shared_block_m(rows, width)
+    bn = (32 if bm == 16 and width == 1536
+          and os.getenv("HCU_STEP5_ROUTER_SHARED_BN32", "0") == "1" else _BN)
     partials, counters = _router_shared_workspace(
-        x, xq, xs, router_weight.shape[1], width, (partials, counters), 1,
+        x, xq, xs, router_weight.shape[1], width, (partials, counters), 1, block_n=bn,
     )
     logits, xs, bm = _project_router_shared_int8(
-        x, router_weight, shared_weight, shared_scale, partials, counters, limit, xq, xs,
+        x, router_weight, shared_weight, shared_scale, partials, counters, limit, xq, xs, block_n=bn,
     )
     q = x.new_empty((rows, width), dtype=torch.int8)
     scale = x.new_empty((rows, 1), dtype=torch.float32)
@@ -465,7 +473,7 @@ def router_shared_int8_selected(
         _shared_epilogue_and_packed_router_topk[(rows, 2)](
             partials, xs, shared_scale, q, scale, logits, router_bias, weights, ids,
             M=rows, I=width, NR=router_weight.shape[1], LIMIT=limit, BM=bm,
-            BN=_BN, SPLIT_K=_SPLIT_K, TOPK=topk, RENORM=renormalize, FACTOR=factor,
+            BN=bn, SPLIT_K=_SPLIT_K, TOPK=topk, RENORM=renormalize, FACTOR=factor,
             static_map=static_map, MAP_STRIDE=static_map.stride(0) if static_map is not None else 0,
             num_warps=4, num_stages=1,
         )
@@ -490,7 +498,7 @@ direct_register_custom_op(
 )
 
 
-def _router_shared_workspace(x, xq, xs, NR, I, workspace, router_tp_size):
+def _router_shared_workspace(x, xq, xs, NR, I, workspace, router_tp_size, block_n=_BN):
     if xq is not None and (
         xq.shape != x.shape or xq.dtype != torch.int8
         or xs is None or xs.shape != (x.shape[0], 1) or xs.dtype != torch.float32
@@ -506,13 +514,13 @@ def _router_shared_workspace(x, xq, xs, NR, I, workspace, router_tp_size):
         workspace = make_router_shared_int8_workspace(x.device, NR, I)
     partials, counters = workspace
     bm = _shared_block_m(x.shape[0], I, router_tp_size)
-    tiles = triton.cdiv(x.shape[0], bm) * (triton.cdiv(NR, _BN) + triton.cdiv(I, _BN))
+    tiles = triton.cdiv(x.shape[0], bm) * (triton.cdiv(NR, block_n) + triton.cdiv(I, block_n))
     if (
         partials.dtype != torch.int32 or counters.dtype != torch.int32
         or partials.device != x.device or counters.device != x.device
         or not partials.is_contiguous() or not counters.is_contiguous()
         or counters.numel() < tiles
-        or partials.numel() < _SPLIT_K * tiles * 2 * bm * _BN
+        or partials.numel() < _SPLIT_K * tiles * 2 * bm * block_n
     ):
         raise ValueError("invalid private router/shared INT8 workspace")
     return partials, counters
