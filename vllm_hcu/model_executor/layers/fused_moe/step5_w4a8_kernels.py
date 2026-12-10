@@ -299,3 +299,34 @@ def _weighted_output(
         ).to(tl.float32)
         rounded = (rounded.to(tl.float32) + value).to(output.dtype.element_ty)
     tl.store(output + row * K + cols, rounded, cols < K)
+
+
+@triton.jit
+def activation_compact(x,q,scale,counts,CAP:tl.constexpr,I:tl.constexpr,
+                       INT8:tl.constexpr,E:tl.constexpr,EXPERT_BLOCK:tl.constexpr,
+                       BLOCK:tl.constexpr,BM:tl.constexpr):
+    ei=tl.arange(0,EXPERT_BLOCK)
+    sizes=tl.minimum(tl.load(counts+ei,ei<E,other=0),CAP)
+    prefix=tl.cumsum(sizes,0)
+    total=tl.sum(sizes,0)
+    cols=tl.arange(0,BLOCK)
+    for start in range(tl.program_id(0)*BM,total,tl.num_programs(0)*BM):
+        ordinal=start+tl.arange(0,BM)
+        valid=ordinal<total
+        expert=tl.sum((ordinal[:,None]>=prefix[None,:]).to(tl.int32),1)
+        expert=tl.where(valid,expert,0)
+        previous=tl.sum(tl.where(ei[None,:]==expert[:,None]-1,prefix[None,:],0),1)
+        row=ordinal-previous
+        flat=expert.to(tl.int64)*CAP+row
+        offset=flat[:,None]*2*I+cols[None,:]
+        mask=valid[:,None] & (cols[None,:]<I)
+        gate=tl.load(x+offset,mask,other=0).to(tl.float32)
+        up=tl.load(x+offset+I,mask,other=0).to(tl.float32)
+        value=(tl.minimum(gate*tl.sigmoid(gate),7.)*
+               tl.minimum(tl.maximum(up,-7.),7.)).to(tl.bfloat16).to(tl.float32)
+        maximum=tl.max(tl.abs(value),1)
+        s=tl.where(maximum>0,maximum/(127. if INT8 else 448.),1.)
+        v=value/s[:,None]
+        if INT8:v=tl.minimum(tl.maximum(libdevice.nearbyint(v),-127.),127.)
+        tl.store(q+flat[:,None]*I+cols[None,:],v,mask)
+        tl.store(scale+flat,s,valid)

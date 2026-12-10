@@ -22,10 +22,15 @@ from vllm_hcu.model_executor.layers.fused_moe.experts.dpsk_v4_deep_gemm_moe impo
     DeepEPAutoDeepGemmExperts, DeepEPAutoW4A8Experts,
     DeepEPDeepGemmContiguousExperts, DeepEPDeepGemmMaskedExperts,
 )
-from vllm_hcu.model_executor.layers.fused_moe.step5_w4a8_kernels import activation_masked
+from vllm_hcu.model_executor.layers.fused_moe.step5_w4a8_kernels import activation_compact, activation_masked
 from vllm_hcu.model_executor.layers.fused_moe.step5_w4a8_policy import uses_step5_deepep
 
 logger = init_logger("vllm.hcu.step5_deepep")
+
+
+@lru_cache(maxsize=None)
+def _compact_activation_grid(device_index: int) -> int:
+    return 4 * torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
 def _gemm(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor,
@@ -163,9 +168,19 @@ class Step5LLExperts(BatchedDeepGemmExperts):
            self.w1_scale.contiguous(), counts, expected, int4, True)
         q = _resize_cache(workspace2.view(dtype), (e, capacity, n // 2))
         scales = torch.empty((e, capacity, 1), device=q.device, dtype=torch.float32)
-        # More independent row programs reduce tails from uneven expert loads.
-        activation_masked[(e, 32)](gateup, q, scales, counts, capacity, n // 2,
-            int4, triton.next_power_of_2(n // 2), ROWS=32, num_warps=4)
+        # Compact only the low-load INT8 path; larger loads and FP8 keep
+        # the original per-expert schedule. Eligibility is local workload,
+        # independent of TP/DP/EP group sizes.
+        if (int4 and expected <= 8
+                and os.getenv("HCU_STEP5_COMPACT_ACTIVATION", "0") == "1"):
+            activation_compact[(_compact_activation_grid(gateup.device.index),)](
+                gateup, q, scales, counts, capacity, n // 2, True, e,
+                triton.next_power_of_2(e), triton.next_power_of_2(n // 2),
+                1, num_warps=4,
+            )
+        else:
+            activation_masked[(e, 32)](gateup, q, scales, counts, capacity, n // 2,
+                int4, triton.next_power_of_2(n // 2), ROWS=32, num_warps=4)
         op(q, self._deepgemm_w2, output, scales, self.w2_scale.contiguous(),
            counts, expected, int4, True)
 
