@@ -1450,9 +1450,10 @@ def spec_indexer_logits(
         and q_prerounded
         and summary.dtype == torch.float8_e4m3fn
     ):
-        if use_lightop:
-            if groups != 1 or proxy_dim != 256 or regions_per_page != 8:
-                raise ValueError("Step5 LightOp indexer requires G1/H4/D256/page8")
+        # The native kernel supports one local KV group. TP1/TP2 can own
+        # multiple groups; keep the grouped FP8 Triton path for those shapes.
+        if (use_lightop and groups == 1 and proxy_dim == 256
+                and regions_per_page == 8):
             torch.ops.vllm.step5_lightop_spec_indexer(
                 index_q, summary, block_table[:num_reqs], weights,
                 nscore[:num_tokens], query_start_loc[:num_reqs + 1], out,

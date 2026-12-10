@@ -3,8 +3,8 @@
 
 
 def supports_step5_ll_topology(tp: int, dp: int, pp: int = 1) -> bool:
-    # EP is TP * DP: 8 ranks for the one-host deployment, otherwise 16.
-    return (tp, dp, pp) in ((4, 2, 1), (4, 4, 1), (1, 16, 1))
+    # EP is TP * DP. TP1/DP32 uses 11 of the 352 experts per rank.
+    return (tp, dp, pp) in ((4, 2, 1), (4, 4, 1), (4, 8, 1), (1, 16, 1), (1, 32, 1))
 
 
 def uses_step5_ll_fused_restore(config) -> bool:

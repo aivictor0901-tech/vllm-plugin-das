@@ -72,6 +72,6 @@ def install_int64_eplb_mapping(router, config):
         return
     if not allows_static_step5_ll_eplb(config):
         raise ValueError("INT64 EPLB mapping requires static Step5 LL placement "
-                         "with TP4/DP2, TP4/DP4 or TP1/DP16")
+                         "with TP4/DP2, TP4/DP4, TP4/DP8, TP1/DP16 or TP1/DP32")
     from types import MethodType
     router._apply_eplb_mapping = MethodType(_map_int64_ids, router)

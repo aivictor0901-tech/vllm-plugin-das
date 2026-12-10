@@ -143,7 +143,7 @@ def install_counter_reset(buffer):
     if not (uses_step5_ll_fused_restore(cfg)
             or uses_replicated_shared_ll_restore(cfg)):
         raise ValueError("Fused LL counters require fixed LL TP4/DP2, TP4/DP4 or "
-                         "TP1/DP16, PP1, EP, FP32 residuals, DBO/SP off")
+                         "TP1/DP16 or TP1/DP32, PP1, EP, FP32 residuals, DBO/SP off")
     if hasattr(buffer, "_hcu_step5_counter_state"):
         return
     state = CounterState(torch.device("cuda", torch.cuda.current_device()))
