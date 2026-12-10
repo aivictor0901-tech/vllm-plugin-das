@@ -393,6 +393,79 @@ def gate_quant_fp8(
     )
 
 
+@triton.jit
+def _swa_merge_gate_heads(
+    m_ws, l_ws, o_ws,
+    cu_seqlens_q, num_seqs,
+    gate_ptr, stride_gt,
+    y_ptr,
+    NH: tl.constexpr,
+    GROUP: tl.constexpr,
+    QL_MAX: tl.constexpr,
+    NUM_SPLITS: tl.constexpr,
+    SEQS_P2: tl.constexpr,
+    HEADS: tl.constexpr,
+):
+    # Parallelize independent head groups; preserve the original online merge
+    # order and BF16 rounding before and after gating. Row-wise INT8 scaling
+    # is computed by the following kernel after all head groups complete.
+    BLOCK_M: tl.constexpr = QL_MAX * GROUP
+    t = tl.program_id(0)
+    offs_r = tl.arange(0, SEQS_P2)
+    ends = tl.load(cu_seqlens_q + 1 + offs_r, mask=offs_r < num_seqs, other=2147483647)
+    done = ends <= t
+    r = tl.sum(done.to(tl.int32), axis=0)
+    if r >= num_seqs:
+        hh = tl.program_id(1) * HEADS + tl.arange(0, HEADS)
+        dd = tl.arange(0, 256)
+        tl.store(y_ptr + t.to(tl.int64) * (NH * 192) + hh[:, None] * 192 + dd[None, :], 0.0, mask=dd[None, :] < 192)
+        return
+    # Start of request r = end of the last finished one (no dependent load).
+    tok = t - tl.max(tl.where(done, ends, 0), axis=0)
+    offs_h = tl.program_id(1) * HEADS + tl.arange(0, HEADS)
+    offs_d = tl.arange(0, 256)
+    d_ok = offs_d < 192
+    num_kv_heads: tl.constexpr = NH // GROUP
+    base = ((r * num_kv_heads + offs_h // GROUP) * NUM_SPLITS) * BLOCK_M + tok * GROUP + offs_h % GROUP
+    m_run = tl.full([HEADS], float("-inf"), tl.float32)
+    l_sum = tl.zeros([HEADS], tl.float32)
+    acc = tl.zeros([HEADS, 256], tl.float32)
+    for s in tl.static_range(NUM_SPLITS):
+        idx = base + s * BLOCK_M
+        m = tl.load(m_ws + idx)
+        l = tl.load(l_ws + idx)
+        o = tl.load(o_ws + idx[:, None] * 192 + offs_d[None, :], mask=d_ok[None, :], other=0.0)
+        m_new = tl.maximum(m_run, m)
+        m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
+        a = tl.exp2(m_run - m_safe)
+        w = l * tl.exp2(m - m_safe)
+        acc = acc * a[:, None] + w[:, None] * o.to(tl.float32)
+        l_sum = l_sum * a + w
+        m_run = m_new
+    acc = acc / tl.where(l_sum > 0, l_sum, 1.0)[:, None]
+    x = acc.to(tl.bfloat16).to(tl.float32)
+    gate = tl.load(gate_ptr + t.to(tl.int64) * stride_gt + offs_h).to(tl.float32)
+    y = (x * tl.sigmoid(gate)[:, None]).to(tl.bfloat16)
+    tl.store(y_ptr + t.to(tl.int64) * (NH * 192) + offs_h[:, None] * 192 + offs_d[None, :], y, mask=d_ok[None, :])
+
+
+@triton.jit
+def _swa_quant_gate_rows(y_ptr, cu, NS: tl.constexpr, xq_ptr, xs_ptr,
+                         WIDTH: tl.constexpr, BLOCK: tl.constexpr):
+    t=tl.program_id(0)
+    d=tl.arange(0,BLOCK)
+    valid=tl.load(cu+NS)
+    if t>=valid:
+        tl.store(xq_ptr+t.to(tl.int64)*WIDTH+d,0,mask=d<WIDTH)
+        tl.store(xs_ptr+t,1.0)
+    else:
+        y=tl.load(y_ptr+t.to(tl.int64)*WIDTH+d,mask=d<WIDTH,other=0).to(tl.float32)
+        amax=tl.maximum(tl.max(tl.abs(y),0),1e-10)
+        q=libdevice.nearbyint(y*(127.0/amax)).to(tl.int8)
+        tl.store(xq_ptr+t.to(tl.int64)*WIDTH+d,q,mask=d<WIDTH)
+        tl.store(xs_ptr+t,amax/127.0)
+
+
 def swa_decode_fp8_d192_gate_quant(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -411,11 +484,34 @@ def swa_decode_fp8_d192_gate_quant(
     gate and quantizes each token row to fp8 (xq [T, NH * 192], xs [T, 1])."""
     num_heads = q.shape[1]
     num_seqs = cu_seqlens_q.shape[0] - 1
+    auto_config = num_warps is None
     if num_warps is None:
         num_warps = 8
     m_ws, l_ws, o_ws, group, ql_max, num_splits = _swa_split(
         q, k, v, cu_seqlens_q, seqused_k, block_table, softmax_scale, window_left
     )
+    # Small rows with all 64 heads underutilize the device in the original
+    # single-program merge. Use head groups only for measured winning shapes;
+    # other shapes, FP8 output and explicit launch overrides keep the old path.
+    if (auto_config and xq.dtype == torch.int8 and num_heads == 64
+            and xq.shape[0] <= 16 and group == 16 and num_splits == 9):
+        merged = torch.empty((xq.shape[0], num_heads * 192),
+                             dtype=torch.bfloat16, device=q.device)
+        heads_per_program = 4 if xq.shape[0] <= 8 else 8
+        _swa_merge_gate_heads[(xq.shape[0], num_heads // heads_per_program)](
+            m_ws, l_ws, o_ws, cu_seqlens_q, num_seqs,
+            gate, gate.stride(0), merged,
+            NH=num_heads, GROUP=group, QL_MAX=ql_max, NUM_SPLITS=num_splits,
+            SEQS_P2=max(triton.next_power_of_2(num_seqs), 2),
+            HEADS=heads_per_program, num_warps=4, enable_fp_fusion=False,
+        )
+        _swa_quant_gate_rows[(xq.shape[0],)](
+            merged, cu_seqlens_q, num_seqs, xq, xs,
+            WIDTH=num_heads * 192,
+            BLOCK=triton.next_power_of_2(num_heads * 192),
+            num_warps=4, enable_fp_fusion=False,
+        )
+        return
     _swa_combine_gate_quant_kernel[(xq.shape[0],)](
         m_ws, l_ws, o_ws, cu_seqlens_q, num_seqs,
         gate, gate.stride(0), xq, xs,
