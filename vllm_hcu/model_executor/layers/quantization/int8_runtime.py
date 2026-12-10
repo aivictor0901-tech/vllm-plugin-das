@@ -4,7 +4,12 @@
 
 from __future__ import annotations
 
+import os
 import torch
+
+# Register before Dynamo traces the first model forward.
+from .small_m_attention_projection import projection_gemm_op
+_SMALL_M_ATTN_PROJECTION_OP = projection_gemm_op()
 
 
 class HcuInt8LinearError(RuntimeError):
@@ -166,17 +171,22 @@ def apply_int8_linear(
     weight = weight.contiguous()
     weight_scale = weight_scale.reshape(n, 1).contiguous()
     try:
-        status, output = hipblaslt_w8a8_gemm(
-            x_q_2d,
-            weight,
-            x_scale_2d,
-            weight_scale,
-            m,
-            n,
-            k,
-            "NT",
-            out_dtype,
-        )
+        if (os.environ.get("HCU_STEP5_SMALL_M_ATTN_PROJECTION", "0") == "1"
+                and out_dtype == torch.bfloat16 and (n, k) == (13888, 4096)):
+            output = _SMALL_M_ATTN_PROJECTION_OP(x_q_2d, weight, x_scale_2d, weight_scale)
+            status = True
+        else:
+            status, output = hipblaslt_w8a8_gemm(
+                x_q_2d,
+                weight,
+                x_scale_2d,
+                weight_scale,
+                m,
+                n,
+                k,
+                "NT",
+                out_dtype,
+            )
     except Exception as exc:
         raise HcuInt8LinearError(
             f"HCU hipBLASLt W8A8 GEMM failed for M={m}, N={n}, K={k}"
