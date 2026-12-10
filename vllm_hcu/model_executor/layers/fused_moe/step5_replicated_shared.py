@@ -152,7 +152,7 @@ def _attention_rs_fake(x, tp_size, group_name):
 
 def _finish_owner(shared: torch.Tensor, routed: torch.Tensor,
                   residual: torch.Tensor, num_tokens: int,
-                  tp_size: int, group_name: str) -> torch.Tensor:
+                  tp_size: int, group_name: str, gather: bool = True) -> torch.Tensor:
     group = _tp_group(tp_size, group_name)
     if shared.dim() != 2 or routed.dim() != 2 or residual.dim() != 2:
         raise ValueError("Step5 replicated shared expects 2D owner tensors")
@@ -167,7 +167,7 @@ def _finish_owner(shared: torch.Tensor, routed: torch.Tensor,
 
     from .step5_fabric_staged import gather_staged, staged_input
     fabric = getattr(group, "_step5_shared_fabric", None)
-    can_stage = tp_size > 1 and callable(getattr(fabric, "_all_gather_tensors", None))
+    can_stage = gather and tp_size > 1 and callable(getattr(fabric, "_all_gather_tensors", None))
     stage = staged_input(fabric, expected, torch.float32) if can_stage else None
     use_stage = stage is not None and fabric.should_custom_ag(stage, 0)
     out = stage if use_stage else torch.empty(expected, dtype=torch.float32, device=shared.device)
@@ -184,6 +184,8 @@ def _finish_owner(shared: torch.Tensor, routed: torch.Tensor,
             num_warps=4,
         )
     finish_pending_counter_reset()
+    if not gather:
+        return out
     if tp_size == 1 or not out.numel():
         return out[:num_tokens]
     # Gather AFTER the FP32 residual addition, so a second residual gather is
@@ -196,8 +198,9 @@ def _finish_owner(shared: torch.Tensor, routed: torch.Tensor,
     return group.all_gather(out, dim=0)[:num_tokens]
 
 
-def _finish_owner_fake(shared, routed, residual, num_tokens, tp_size, group_name):
-    return shared.new_empty((num_tokens, shared.shape[1]), dtype=torch.float32)
+def _finish_owner_fake(shared, routed, residual, num_tokens, tp_size, group_name, gather=True):
+    rows = num_tokens if gather else (num_tokens + tp_size - 1) // tp_size
+    return shared.new_empty((rows, shared.shape[1]), dtype=torch.float32)
 
 
 @functools.lru_cache(maxsize=1)

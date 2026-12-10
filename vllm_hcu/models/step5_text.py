@@ -1503,6 +1503,7 @@ class Step5Attention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         x_and_scale_quanted: tuple[torch.Tensor, torch.Tensor] | None = None,
+        rs_norm_inputs=None,
     ) -> torch.Tensor:
         if x_and_scale_quanted is not None and self.qkvg_int8_weight is None:
             raise ValueError("prequantized Step5 attention requires INT8 QKVG weights")
@@ -1547,7 +1548,7 @@ class Step5Attention(nn.Module):
                 gate=extra_dims if self.fused_gate or int8_epilogue else None,
                 int8_output=int8_epilogue,
             )
-            return self._gate_o_proj(attn_output, extra_dims, hidden_states)
+            return self._gate_o_proj(attn_output, extra_dims, hidden_states, rs_norm_inputs)
         if FUSED_ATTN_QK_NORM_ROPE and can_fuse_attention_qk_norm_rope(
             self, q, k, positions
         ):
@@ -1582,15 +1583,16 @@ class Step5Attention(nn.Module):
 
             if step5_dsa_gate_quant.can_use(self, q, extra_dims):
                 quantized = step5_dsa_gate_quant.forward(self, q, k, v, extra_dims)
-                return self._gate_o_proj(quantized, extra_dims, hidden_states)
+                return self._gate_o_proj(quantized, extra_dims, hidden_states, rs_norm_inputs)
         attn_output = self.attn(q, k, v)
-        return self._gate_o_proj(attn_output, extra_dims, hidden_states)
+        return self._gate_o_proj(attn_output, extra_dims, hidden_states, rs_norm_inputs)
 
     def _gate_o_proj(
         self,
         attn_output: torch.Tensor,
         extra_dims: torch.Tensor | None,
         hidden_states: torch.Tensor,
+        rs_norm_inputs=None,
     ) -> torch.Tensor:
         if isinstance(attn_output, tuple):
             # Already gated and quantized (step5_swa_fused, fused_gate).
@@ -1598,21 +1600,27 @@ class Step5Attention(nn.Module):
                 # Only metadata is read from input; the explicit pair owns
                 # the payload/scale and the provider retains BF16 output.
                 if getattr(self, "_owner_projection_group", None) is not None:
+                    if rs_norm_inputs is not None:
+                        if getattr(self,'_step5_rs_slots_enabled',False):
+                            return torch.ops.vllm.step5_projection_rs_norm_slots.default(*attn_output,self.o_proj.weight,
+                                self.o_proj.weight_scale,*rs_norm_inputs,*self._owner_projection_group,self.layer_idx)
+                        return torch.ops.vllm.step5_projection_rs_norm.default(*attn_output, self.o_proj.weight,
+                            self.o_proj.weight_scale, *rs_norm_inputs, *self._owner_projection_group)
                     return torch.ops.vllm.step5_int8_projection_rs.default(*attn_output, self.o_proj.weight,
                                               self.o_proj.weight_scale, *self._owner_projection_group)
                 output, _ = self.o_proj._forward_with_hcu_quanted(
                     attn_output[0], attn_output
                 )
-                return self._finish_projection(output)
+                return self._finish_projection(output, rs_norm_inputs)
             output, _ = self.o_proj(attn_output)
-            return self._finish_projection(output)
+            return self._finish_projection(output, rs_norm_inputs)
         if self.fused_gate and extra_dims is not None:
             output, _ = self.o_proj(
                 _get_step5_swa_fused().gate_quant(
                     attn_output.view(-1, attn_output.shape[-1]), extra_dims
                 )
             )
-            return self._finish_projection(output)
+            return self._finish_projection(output, rs_norm_inputs)
         # Inductor keeps sigmoid in FP32 through the multiply; eager PyTorch
         # rounds the sigmoid tensor to BF16 first. Preserve each path's ABI.
         if (
@@ -1630,12 +1638,18 @@ class Step5Attention(nn.Module):
                 # The prequantized contract skips another input quantizer.
                 # Keep RowParallelLinear's bias, TP reduction and return ABI.
                 if getattr(self, "_owner_projection_group", None) is not None:
+                    if rs_norm_inputs is not None:
+                        if getattr(self,'_step5_rs_slots_enabled',False):
+                            return torch.ops.vllm.step5_projection_rs_norm_slots.default(*quantized,self.o_proj.weight,
+                                self.o_proj.weight_scale,*rs_norm_inputs,*self._owner_projection_group,self.layer_idx)
+                        return torch.ops.vllm.step5_projection_rs_norm.default(*quantized, self.o_proj.weight,
+                            self.o_proj.weight_scale, *rs_norm_inputs, *self._owner_projection_group)
                     return torch.ops.vllm.step5_int8_projection_rs.default(*quantized, self.o_proj.weight,
                                               self.o_proj.weight_scale, *self._owner_projection_group)
                 output, _ = self.o_proj._forward_with_hcu_quanted(
                     attn_output, quantized
                 )
-                return self._finish_projection(output)
+                return self._finish_projection(output, rs_norm_inputs)
         if self.use_head_wise_attn_gate:
             if extra_dims is None:
                 extra_dims, _ = self.g_proj(hidden_states)
@@ -1645,14 +1659,17 @@ class Step5Attention(nn.Module):
             )
             attn_output = output.view(*attn_output.shape)
         output, _ = self.o_proj(attn_output)
-        return self._finish_projection(output)
+        return self._finish_projection(output, rs_norm_inputs)
 
-    def _finish_projection(self, output):
+    def _finish_projection(self, output, rs_norm_inputs=None):
         group = getattr(self, "_owner_projection_group", None)
         if group is None:
             return output
         from vllm_hcu.model_executor.layers.fused_moe.step5_replicated_shared import attention_rs_op
-        return attention_rs_op()(output, *group)
+        reduced=attention_rs_op()(output, *group)
+        if rs_norm_inputs is not None:
+            return torch.ops.vllm.step5_add_norm_quant_int8.default(reduced,*rs_norm_inputs)
+        return reduced
 
 
 
@@ -2212,6 +2229,10 @@ class Step5DecoderLayer(nn.Module):
             )
             attention_rs_op()
             finish_owner_op()
+            from vllm_hcu.model_executor.layers.fused_moe import step5_owner_quant_gather
+            step5_owner_quant_gather.initialize_owner_collective(self.tp_group.world_size)
+            if os.environ.get("HCU_STEP5_OWNER_ADD_NORM", "0") == "1":
+                from vllm_hcu.model_executor.layers.fused_moe import step5_owner_add_norm
             from vllm_hcu.model_executor.layers.fused_moe.step5_shared_fabric import initialize_shared_fabric
             initialize_shared_fabric(self.tp_group)
             if (self.tp_group._step5_shared_fabric is not None
@@ -2228,12 +2249,64 @@ class Step5DecoderLayer(nn.Module):
         self.post_attention_layernorm = _fp32_gemma_rms_norm(
             config.hidden_size, config.rms_norm_eps
         )
+        self._step5_rs_norm_enabled = (os.getenv('HCU_STEP5_RS_NORM_FUSION','0')=='1'
+            and self._step5_replicated_shared and getattr(self.self_attn,'_owner_projection_group',None) is not None)
+        if self._step5_rs_norm_enabled:
+            parallel=vllm_config.parallel_config
+            if (parallel.tensor_parallel_size,parallel.data_parallel_size,parallel.pipeline_parallel_size) not in ((4,2,1),(4,4,1),(4,8,1)):
+                raise ValueError('RSNorm requires TP4, DP2/DP4/DP8, PP1')
+            from vllm_hcu.model_executor.layers.fused_moe import step5_rs_norm
+            step5_rs_norm.native()
+            if os.getenv('HCU_STEP5_RS_SLOTS','0')=='1':
+                sched=vllm_config.scheduler_config
+                if (not parallel.enable_expert_parallel or getattr(parallel,'enable_dbo',False)
+                        or config.num_hidden_layers!=92 or config.hidden_size!=4096
+                        or sched.max_num_batched_tokens>1024 or sched.max_num_seqs>64
+                        or getattr(vllm_config.speculative_config,'num_speculative_tokens',0)>3
+                        or os.getenv('HCU_STEP5_LL_SERIAL')!='1'):
+                    raise ValueError('RS slots require frozen92layer TP4,DP2or4or8,PP1,EP,serial,noDBO,batch<=1024,seqs<=64')
+                from vllm_hcu.model_executor.layers.fused_moe import step5_rs_slots
+                step5_rs_slots.native()
+                self.self_attn._step5_rs_slots_enabled=True
+        self._quant_slots_enabled=(os.getenv('HCU_STEP5_QUANT_SLOTS','0')=='1' and 4<=self.layer_idx<=90)
+        if self._quant_slots_enabled:
+            parallel=vllm_config.parallel_config
+            sched=vllm_config.scheduler_config
+            if ((parallel.tensor_parallel_size,parallel.data_parallel_size,parallel.pipeline_parallel_size) not in ((4,2,1),(4,4,1),(4,8,1))
+                    or not parallel.enable_expert_parallel or getattr(parallel,'enable_dbo',False)
+                    or config.num_hidden_layers!=92 or config.hidden_size!=4096
+                    or sched.max_num_batched_tokens>1024 or sched.max_num_seqs>64
+                    or getattr(vllm_config.speculative_config,'num_speculative_tokens',0)>3
+                    or os.getenv('HCU_STEP5_OWNER_QUANT_GATHER')!='1'
+                    or os.getenv('HCU_STEP5_OWNER_ADD_NORM')!='1'
+                    or os.getenv('HCU_STEP5_LL_SERIAL')!='1'):
+                raise ValueError('Quant slots require frozen92layer TP4,DP2or4or8,PP1,EP,owner path,serial,noDBO,batch<=1024,seqs<=64')
+            from vllm_hcu.model_executor.layers.fused_moe import step5_owner_quant_slots
+            step5_owner_quant_slots.native()
         self.prefix = prefix
+
+    def _rs_norm_arguments(self,residual,owner_input):
+        if not (self._step5_rs_norm_enabled and torch.compiler.is_compiling()
+                and INT8_ATTN_NORM_QUANT and self.compute_dtype==torch.bfloat16
+                and _can_fuse_int8_shared_expert(self.moe.share_expert)):
+            return None
+        if not owner_input:
+            from vllm_hcu.model_executor.layers.fused_moe.step5_replicated_shared import owner_residual
+            group=get_tp_group();residual=owner_residual(residual,group.world_size,group.rank_in_group)
+        return residual,self.post_attention_layernorm.weight,self.post_attention_layernorm.variance_epsilon
 
     def _cast_for_residual(self, hidden_states: torch.Tensor) -> torch.Tensor:
         if not self.fp32_residual_connection:
             return hidden_states
         return hidden_states.to(torch.float32)
+
+    def _can_consume_owner_quant(self) -> bool:
+        attention = self.self_attn
+        return (
+            getattr(self, "_step5_replicated_shared", False)
+            and attention.qkvg_int8_weight is not None
+            and (attention.indexer is None or attention.indexer.pre_projected)
+        )
 
     def _forward_ffn(
         self,
@@ -2242,6 +2315,7 @@ class Step5DecoderLayer(nn.Module):
         residual: torch.Tensor | None = None,
         orig_num_tokens: int | None = None,
         shared_x_and_scale_quanted: tuple[torch.Tensor, torch.Tensor] | None = None,
+        defer_owner_gather: bool = False,
     ) -> torch.Tensor:
         if not self.use_moe:
             return self.mlp(hidden_states)
@@ -2251,11 +2325,14 @@ class Step5DecoderLayer(nn.Module):
         )
         if getattr(self, "_step5_replicated_shared", False):
             assert residual is not None and orig_num_tokens is not None
+            if defer_owner_gather and os.environ.get("HCU_STEP5_OWNER_ADD_NORM", "0") == "1":
+                # Keep the three owner contributions until the immediately following norm.
+                return shared_output, routed_output, residual
             from vllm_hcu.model_executor.layers.fused_moe.step5_replicated_shared import finish_owner_op
             group = get_tp_group()
             return finish_owner_op()(
                 shared_output, routed_output, residual, orig_num_tokens,
-                group.world_size, group.unique_name,
+                group.world_size, group.unique_name, not defer_owner_gather,
             )
         if getattr(self.moe, "_step5_ll_fused_restore", False) and not input_is_sequence_parallel:
             from vllm_hcu.model_executor.layers.fused_moe.step5_deepep import restore_ll_shared_and_routed
@@ -2330,42 +2407,77 @@ class Step5DecoderLayer(nn.Module):
     def forward_residual(
         self, positions: torch.Tensor, hidden_states: torch.Tensor,
         residual: torch.Tensor | None = None,
+        owner_input: bool = False, defer_owner_gather: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Keep the FFN contribution separate until the next input norm.
 
         Public layer.forward and pipeline boundaries still materialize their
         original FP32 sum. Only the internal FP32 decode loop carries the pair.
         """
-        orig_num_tokens = hidden_states.shape[0]
-        norm_quanted = self._norm_attention_input(hidden_states, residual)
+        orig_num_tokens = positions.shape[0] if owner_input else hidden_states.shape[0]
+        if owner_input:
+            if residual is not None:
+                raise RuntimeError("owner input already contains its FP32 residual")
+            group = get_tp_group()
+            if isinstance(hidden_states, tuple):
+                if self._quant_slots_enabled and 4<=self.layer_idx<=90:
+                    hidden_states,x_q,x_scale=torch.ops.vllm.step5_owner_add_norm_quant_gather_slots(
+                        *hidden_states,self.input_layernorm.weight,self.input_layernorm.variance_epsilon,
+                        orig_num_tokens,group.world_size,group.unique_name,self.layer_idx)
+                else:
+                    hidden_states, x_q, x_scale = torch.ops.vllm.step5_owner_add_norm_quant_gather(
+                        *hidden_states, self.input_layernorm.weight,
+                        self.input_layernorm.variance_epsilon, orig_num_tokens,
+                        group.world_size, group.unique_name,
+                    )
+            else:
+                x_q, x_scale = torch.ops.vllm.step5_owner_norm_quant_gather(
+                    hidden_states, self.input_layernorm.weight,
+                    self.input_layernorm.variance_epsilon, orig_num_tokens,
+                    group.world_size, group.unique_name,
+                )
+            norm_quanted = (
+                x_q.new_empty(x_q.shape, dtype=self.compute_dtype),
+                x_q, x_scale, hidden_states,
+            )
+        else:
+            norm_quanted = self._norm_attention_input(hidden_states, residual)
+        rs_norm_inputs = None
         if norm_quanted is None:
             residual = (hidden_states if residual is None else
                         self._cast_for_residual(hidden_states) + residual)
             hidden_states = self.input_layernorm(residual).to(self.compute_dtype)
+            rs_norm_inputs = self._rs_norm_arguments(residual,owner_input)
             hidden_states = self.self_attn(
-                positions=positions, hidden_states=hidden_states,
+                positions=positions, hidden_states=hidden_states, rs_norm_inputs=rs_norm_inputs,
             )
         else:
             hidden_states, x_q, x_scale, residual = norm_quanted
+            rs_norm_inputs = self._rs_norm_arguments(residual,owner_input)
             hidden_states = self.self_attn(
-                positions=positions, hidden_states=hidden_states,
+                positions=positions, hidden_states=hidden_states, rs_norm_inputs=rs_norm_inputs,
                 x_and_scale_quanted=(x_q, x_scale),
             )
 
-        if getattr(self, "_step5_replicated_shared", False):
+        if rs_norm_inputs is None and getattr(self, "_step5_replicated_shared", False):
             from vllm_hcu.model_executor.layers.fused_moe.step5_replicated_shared import (
                 attention_rs_op, owner_residual,
             )
             group = get_tp_group()
-            if getattr(self.self_attn, "_owner_projection_group", None) is None:
+            if (group.world_size > 1
+                    and getattr(self.self_attn, "_owner_projection_group", None) is None):
                 hidden_states = attention_rs_op()(
                     hidden_states, group.world_size, group.unique_name,
                 )
-            residual = owner_residual(residual, group.world_size, group.rank_in_group)
+            if not owner_input and group.world_size > 1:
+                residual = owner_residual(residual, group.world_size, group.rank_in_group)
 
         shared_quanted = None
+        if rs_norm_inputs is not None:
+            hidden_states,x_q,x_scale,residual=hidden_states
+            shared_quanted=(x_q,x_scale)
         if (
-            INT8_ATTN_NORM_QUANT and torch.compiler.is_compiling()
+            shared_quanted is None and INT8_ATTN_NORM_QUANT and torch.compiler.is_compiling()
             and self.compute_dtype == torch.bfloat16 and self.use_moe
             and (self.moe.fold_shared_expert or self.moe._step5_ll_fused_restore
                  or getattr(self, "_step5_replicated_shared", False))
@@ -2390,6 +2502,7 @@ class Step5DecoderLayer(nn.Module):
             residual=residual if getattr(self, "_step5_replicated_shared", False) else None,
             orig_num_tokens=orig_num_tokens,
             shared_x_and_scale_quanted=shared_quanted,
+            defer_owner_gather=defer_owner_gather,
         )
         # finish_owner already added the local FP32 residual before gathering.
         # Returning None prevents public forward/the model loop adding it twice.
@@ -2528,10 +2641,28 @@ class Step5Model(nn.Module):
             and get_pp_group().world_size == 1
         ):
             residual = None
+            from vllm_hcu.ops.step5.attention_int8 import ATTN_INT8_MAX_M
+            owner_input = False
             for i in range(self.start_layer, self.end_layer):
-                hidden_states, residual = self.layers[i].forward_residual(
-                    positions, hidden_states, residual,
+                layer = self.layers[i]
+                defer_owner_gather = (
+                    os.environ.get("HCU_STEP5_OWNER_QUANT_GATHER", "0") == "1"
+                    and positions.ndim == 1
+                    and positions.shape[0] <= ATTN_INT8_MAX_M
+                    # TP1 also benefits from local shared+routed+residual,
+                    # counter reset, RMSNorm and INT8 quantization fusion.
+                    and (get_tp_group().world_size > 1
+                         or os.environ.get("HCU_STEP5_OWNER_ADD_NORM", "0") == "1")
+                    and (hidden_states[0] if isinstance(hidden_states, tuple) else hidden_states).shape[-1] == 4096
+                    and i + 1 < self.end_layer
+                    and getattr(layer, "_step5_replicated_shared", False)
+                    and self.layers[i + 1]._can_consume_owner_quant()
                 )
+                hidden_states, residual = layer.forward_residual(
+                    positions, hidden_states, residual,
+                    owner_input=owner_input, defer_owner_gather=defer_owner_gather,
+                )
+                owner_input = defer_owner_gather
             if residual is not None:
                 hidden_states = hidden_states.to(torch.float32) + residual
         else:
