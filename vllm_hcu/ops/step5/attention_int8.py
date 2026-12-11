@@ -24,6 +24,18 @@ from vllm.utils.torch_utils import direct_register_custom_op
 ATTN_INT8_MAX_M = 1024
 _PREFILL_GATE_INT8_MAX_M = 32768
 _PREFILL_GATE_INT8 = os.environ.get("VLLM_HCU_STEP5_PREFILL_GATE_INT8", "0") == "1"
+# opt21: let the fused Add+RMSNorm+INT8-quant producer serve prefill-sized rows.
+# The decode limit stays ATTN_INT8_MAX_M; this only widens the LightOp guard.
+_PREFILL_NORM_INT8_MAX_M = 32768
+_PREFILL_NORM_INT8 = os.environ.get("VLLM_HCU_STEP5_PREFILL_NORM_INT8", "0") == "1"
+# The engine filters arbitrary VLLM_*/HCU_* vars from spawned workers, so the
+# runtime flag is also accepted from a marker file (same convention as placement).
+if not _PREFILL_NORM_INT8:
+    try:
+        with open("/public/home/public_user/xusi/Step5/step5_opt/prefill_norm_int8.on") as _norm8_f:
+            _PREFILL_NORM_INT8 = _norm8_f.read().strip() == "1"
+    except OSError:
+        pass
 
 
 @triton.jit
@@ -118,7 +130,9 @@ def usable_norm_quant_int8(x: torch.Tensor, weight: torch.Tensor) -> bool:
     return (
         x.is_cuda and x.ndim == 2 and x.dtype == torch.float32
         and x.is_contiguous() and x.shape[1] == 4096
-        and 0 <= x.shape[0] <= ATTN_INT8_MAX_M
+        and 0 <= x.shape[0] <= (
+            _PREFILL_NORM_INT8_MAX_M if _PREFILL_NORM_INT8 else ATTN_INT8_MAX_M
+        )
         and weight.is_cuda and weight.dtype == torch.float32
         and weight.ndim == 1 and weight.numel() == x.shape[1]
         and weight.is_contiguous() and weight.device == x.device

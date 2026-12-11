@@ -155,6 +155,93 @@ def _store_value(value, dtype: tl.constexpr, ROUND_E4M3: tl.constexpr):
     return out
 
 
+def _dense_qk_tiles(head_dim: int, rotary_dim: int) -> tuple[int, ...] | None:
+    """Tail tile sizes for the dense indexer-q kernel (each a power of two).
+
+    The rotated span is ``2 * rotary_dim`` dims from two dense tiles; the rest of
+    the head is split into at most four power-of-two tiles (largest first).
+    Anything that cannot be tiled within four pieces stays on the per-head
+    kernel. Step-5's runtime shape is head_dim=256, rotary_dim=16, leaving a
+    224-wide tail that decomposes as 128 + 64 + 32.
+    """
+    if rotary_dim <= 0 or rotary_dim & (rotary_dim - 1):
+        return None
+    tail = head_dim - 2 * rotary_dim
+    if tail < 0:
+        return None
+    pieces = []
+    while tail:
+        piece = 1 << (tail.bit_length() - 1)
+        pieces.append(piece)
+        tail -= piece
+    if len(pieces) > 4:
+        return None
+    return tuple(pieces)
+
+
+@triton.jit
+def _indexer_q_norm_rope_dense_kernel(
+    x_ptr, out_ptr, weight_ptr, cos_ptr, sin_ptr, positions_ptr,
+    stride_x_token, stride_out_token, stride_cos, eps, weight_bias,
+    D: tl.constexpr, R: tl.constexpr, T1: tl.constexpr, T2: tl.constexpr,
+    T3: tl.constexpr, T4: tl.constexpr, BH: tl.constexpr,
+    ROUND_E4M3: tl.constexpr,
+):
+    """One program per token, all query heads, dense tiles only.
+
+    Tiles: rope real ``[0, R)``, rope imag ``[R, 2R)``, then up to four
+    power-of-two tail tiles covering ``[2R, D)``. Every lane is used and the
+    rotation needs no cross-lane gather, unlike the per-(token, head) kernel.
+    """
+    token = tl.program_id(0).to(tl.int64)
+    hs = tl.arange(0, BH)
+    base = x_ptr + token * stride_x_token + hs[:, None] * D
+    obase = out_ptr + token * stride_out_token + hs[:, None] * D
+    a = tl.arange(0, R)[None, :]
+    b = a + R
+    xa = tl.load(base + a).to(tl.float32)
+    xb = tl.load(base + b).to(tl.float32)
+    ss = tl.sum(xa * xa, 1) + tl.sum(xb * xb, 1)
+    if T1 > 0:
+        p1 = 2 * R + tl.arange(0, T1)[None, :]
+        x1 = tl.load(base + p1).to(tl.float32)
+        ss += tl.sum(x1 * x1, 1)
+    if T2 > 0:
+        p2 = 2 * R + T1 + tl.arange(0, T2)[None, :]
+        x2 = tl.load(base + p2).to(tl.float32)
+        ss += tl.sum(x2 * x2, 1)
+    if T3 > 0:
+        p3 = 2 * R + T1 + T2 + tl.arange(0, T3)[None, :]
+        x3 = tl.load(base + p3).to(tl.float32)
+        ss += tl.sum(x3 * x3, 1)
+    if T4 > 0:
+        p4 = 2 * R + T1 + T2 + T3 + tl.arange(0, T4)[None, :]
+        x4 = tl.load(base + p4).to(tl.float32)
+        ss += tl.sum(x4 * x4, 1)
+    rstd = tl.rsqrt(ss / D + eps)
+    ya = (xa * rstd[:, None]) * (tl.load(weight_ptr + a) + weight_bias)
+    yb = (xb * rstd[:, None]) * (tl.load(weight_ptr + b) + weight_bias)
+    pos = tl.load(positions_ptr + token).to(tl.int64)
+    cos = tl.load(cos_ptr + pos * stride_cos + a)
+    sin = tl.load(sin_ptr + pos * stride_cos + a)
+    tl.store(obase + a, _store_value(ya * cos - yb * sin,
+                                     out_ptr.dtype.element_ty, ROUND_E4M3))
+    tl.store(obase + b, _store_value(yb * cos + ya * sin,
+                                     out_ptr.dtype.element_ty, ROUND_E4M3))
+    if T1 > 0:
+        y1 = (x1 * rstd[:, None]) * (tl.load(weight_ptr + p1) + weight_bias)
+        tl.store(obase + p1, _store_value(y1, out_ptr.dtype.element_ty, ROUND_E4M3))
+    if T2 > 0:
+        y2 = (x2 * rstd[:, None]) * (tl.load(weight_ptr + p2) + weight_bias)
+        tl.store(obase + p2, _store_value(y2, out_ptr.dtype.element_ty, ROUND_E4M3))
+    if T3 > 0:
+        y3 = (x3 * rstd[:, None]) * (tl.load(weight_ptr + p3) + weight_bias)
+        tl.store(obase + p3, _store_value(y3, out_ptr.dtype.element_ty, ROUND_E4M3))
+    if T4 > 0:
+        y4 = (x4 * rstd[:, None]) * (tl.load(weight_ptr + p4) + weight_bias)
+        tl.store(obase + p4, _store_value(y4, out_ptr.dtype.element_ty, ROUND_E4M3))
+
+
 @triton.jit
 def _indexer_norm_rope_body(
     token,
@@ -363,6 +450,22 @@ def _norm_rope(
     round_e4m3: bool = False,
 ) -> torch.Tensor:
     out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+    dense_tiles = (
+        _dense_qk_tiles(head_dim, rotary_dim)
+        if (bias is None and not subtract_mean
+            and (num_heads & (num_heads - 1)) == 0 and 0 < num_heads <= 32)
+        else None
+    )
+    if dense_tiles is not None:
+        tt = tuple(dense_tiles) + (0,) * (4 - len(dense_tiles))
+        _indexer_q_norm_rope_dense_kernel[(x.shape[0],)](
+            x, out, weight, cos, sin, positions,
+            x.stride(0), out.stride(0), cos.stride(0), eps, weight_bias,
+            D=head_dim, R=rotary_dim, T1=tt[0], T2=tt[1], T3=tt[2], T4=tt[3],
+            BH=num_heads, ROUND_E4M3=round_e4m3, num_warps=2,
+            enable_fp_fusion=False,
+        )
+        return out
     _indexer_norm_rope_kernel[(x.shape[0], num_heads)](
         x,
         out,

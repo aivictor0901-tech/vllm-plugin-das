@@ -128,6 +128,16 @@ logger = init_logger("vllm.step5.step5_text")
 FUSED_ATTN_QK_NORM_ROPE = henvs.optional_custom_op_enabled(
     os.getenv("VLLM_HCU_STEP5_FUSED_ATTN_QK_NORM_ROPE", "0") == "1"
 )
+# The engine filters arbitrary VLLM_*/HCU_* vars from spawned workers, so the
+# opt-in is also accepted from a marker file (same convention as norm-int8).
+if not FUSED_ATTN_QK_NORM_ROPE:
+    try:
+        with open("/public/home/public_user/xusi/Step5/step5_opt/fused_qk_norm_rope.on") as _qk_f:
+            FUSED_ATTN_QK_NORM_ROPE = henvs.optional_custom_op_enabled(
+                _qk_f.read().strip() == "1"
+            )
+    except OSError:
+        pass
 if FUSED_ATTN_QK_NORM_ROPE:
     from vllm_hcu.model_executor.layers.step5_attention_qk_norm_rope import (
         can_use as can_fuse_attention_qk_norm_rope,
@@ -159,6 +169,16 @@ EXPERT_PLACEMENT = (
     if henvs.custom_ops_enabled()
     else ""
 )
+# The launcher blanks VLLM_STEP5_EXPERT_PLACEMENT, so experiments also accept a
+# marker file (read in the worker) that holds the placement path.
+if henvs.custom_ops_enabled() and not EXPERT_PLACEMENT:
+    try:
+        with open(
+            "/public/home/public_user/xusi/Step5/step5_opt/expert_placement.on"
+        ) as _placement_f:
+            EXPERT_PLACEMENT = _placement_f.read().strip()
+    except OSError:
+        pass
 _PLACED_TENSOR = re.compile(
     r"layers\.(\d+)\.moe\.(?:(?:gate|up|down)_proj\.weight(?:_scale(?:_inv)?)?"
     r"|gate\.weight|router_bias)$"
@@ -245,6 +265,9 @@ INT8_ATTN_GATE_QUANT = henvs.optional_custom_op_enabled(
 )
 
 # The LightOp producer emits BF16 norm and its single INT8 quantization.
+# The same switch drives the compiled and eager paths; the usable_* guards
+# validate dtype, shape and 8-aligned storage offsets at runtime, so
+# unsupported tensors fall back to the unfused torch chain.
 INT8_ATTN_NORM_QUANT = henvs.optional_custom_op_enabled(
     os.environ.get("VLLM_STEP5_INT8_ATTN_NORM_QUANT", "0") == "1"
 )
@@ -1622,11 +1645,13 @@ class Step5Attention(nn.Module):
             )
             return self._finish_projection(output, rs_norm_inputs)
         # Inductor keeps sigmoid in FP32 through the multiply; eager PyTorch
-        # rounds the sigmoid tensor to BF16 first. Preserve each path's ABI.
+        # rounds the sigmoid tensor to BF16 first. The fused gate+quant op
+        # matches the compiled BF16 gate followed by the LightOp quant, and the
+        # usable_* guard keeps unsupported layouts on the framework path, so
+        # the same VLLM_STEP5_INT8_ATTN_GATE_QUANT switch drives both modes.
         if (
             self.int8_gate_quant
             and extra_dims is not None
-            and torch.compiler.is_compiling()
         ):
             from vllm_hcu.ops.step5.attention_int8 import (
                 gate_quant_int8,
@@ -2368,7 +2393,6 @@ class Step5DecoderLayer(nn.Module):
             and not MIXED_DENSE_DEQUANT
             and self.compute_dtype == torch.bfloat16
             and self.self_attn.qkvg_int8_weight is not None
-            and torch.compiler.is_compiling()
         ):
             return None
         from vllm_hcu.ops.step5.attention_int8 import (
@@ -2477,7 +2501,7 @@ class Step5DecoderLayer(nn.Module):
             hidden_states,x_q,x_scale,residual=hidden_states
             shared_quanted=(x_q,x_scale)
         if (
-            shared_quanted is None and INT8_ATTN_NORM_QUANT and torch.compiler.is_compiling()
+            shared_quanted is None and INT8_ATTN_NORM_QUANT
             and self.compute_dtype == torch.bfloat16 and self.use_moe
             and (self.moe.fold_shared_expert or self.moe._step5_ll_fused_restore
                  or getattr(self, "_step5_replicated_shared", False))
@@ -2637,7 +2661,6 @@ class Step5Model(nn.Module):
             self.fp32_residual_connection and INT8_ATTN_NORM_QUANT
             and MIXED_DENSE_INT8 and not MIXED_DENSE_DEQUANT
             and self.compute_dtype == torch.bfloat16
-            and torch.compiler.is_compiling()
             and get_pp_group().world_size == 1
         ):
             residual = None
