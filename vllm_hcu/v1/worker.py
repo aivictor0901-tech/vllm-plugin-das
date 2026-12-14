@@ -122,6 +122,40 @@ class HcuGPUWorker(Worker):
 
         enable_in_worker(vllm_config)
 
+    def profile(self, is_start: bool = True, profile_prefix: str | None = None):
+        """Include Step5 DBO threads and Python call stacks in torch traces."""
+        from vllm_hcu.runtime_compat.step5 import is_step5_config
+
+        config = self.profiler_config
+        if (is_start and config is not None and config.profiler == "torch"
+                and config.torch_profiler_with_stack
+                and is_step5_config(self.vllm_config)):
+            if self.profiler is None:
+                from vllm.distributed.utils import get_worker_rank_suffix
+                from vllm.profiler.wrapper import TorchProfilerWrapper
+
+                suffix = get_worker_rank_suffix(global_rank=self.rank)
+                name = f"{profile_prefix}_{suffix}" if profile_prefix else suffix
+                self.profiler = TorchProfilerWrapper(
+                    config, worker_name=name, local_rank=self.local_rank,
+                    activities=["CPU", "CUDA"],
+                )
+            # The upstream wrapper constructs this lazily in profile(). Set
+            # options before its first start; the normal inference path never
+            # creates a profiler. Global record callbacks include DBO threads;
+            # Python-function events retain stacks as in upstream torch
+            # traces; avoid repeating verbose stack strings on every event.
+            self.profiler.profiler.experimental_config = (
+                torch._C._profiler._ExperimentalConfig(
+                    profile_all_threads=True,
+                )
+            )
+            runner_logger.info(
+                "Step5 torch profiler: all CPU threads, Python stacks, rank=%d",
+                self.rank,
+            )
+        return super().profile(is_start=is_start, profile_prefix=profile_prefix)
+
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
         """Load the model, then require every enabled patch chain to be live."""
 
