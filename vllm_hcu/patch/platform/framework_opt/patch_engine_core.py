@@ -7,6 +7,8 @@ from __future__ import annotations
 import functools
 import importlib
 import os
+import queue
+import time
 from types import ModuleType
 
 from vllm_hcu.patch.runtime_state import (
@@ -64,6 +66,30 @@ def _prepare_engine_core_runtime() -> None:
     from vllm_hcu.patch.worker import prepare_worker_patches
 
     prepare_worker_patches()
+
+
+def _wait_for_first_dp_request(proc, unpaused, timeout: float) -> None:
+    """Allow an idle rank to join a new DP wave before its first dummy step."""
+    if not proc.engines_running or proc.step_counter != 0 or proc.batch_queue:
+        return
+    # Several wave notifications can arrive before the actual ADD. Deliver
+    # all control messages in order without restarting the timeout.
+    deadline = time.monotonic() + timeout
+    while (
+        not proc.pending_pause
+        and proc.scheduler.pause_state == unpaused
+        and not proc.scheduler.has_requests()
+        and proc.is_running()
+    ):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            item = proc.input_queue.get(timeout=remaining)
+        except queue.Empty:
+            break
+        proc._handle_client_request(*item)
+
 
 
 def apply_to_module(module: ModuleType) -> bool:
@@ -134,6 +160,18 @@ def apply_to_module(module: ModuleType) -> bool:
     setattr(hcu_handle_client_request, _REQUEST_WRAPPER, True)
     proc._vllm_hcu_original_init = proc_init
     proc._vllm_hcu_original_handle_client_request = handle
+    wait_ms = int(os.environ.get("HCU_STEP5_DP_START_WAIT_MS", "0"))
+    if wait_ms > 0:
+        dp = target.DPEngineCoreProc
+        process_input_queue = dp._process_input_queue
+
+        @functools.wraps(process_input_queue)
+        def hcu_process_input_queue(self):
+            process_input_queue(self)
+            _wait_for_first_dp_request(self, target.PauseState.UNPAUSED, wait_ms / 1000)
+
+        dp._process_input_queue = hcu_process_input_queue
+
     proc.__init__ = hcu_engine_core_proc_init
     proc._handle_client_request = hcu_handle_client_request
     # ``post_step`` is deliberately validated but left untouched.  Clean

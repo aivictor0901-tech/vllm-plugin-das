@@ -76,6 +76,26 @@ def _apply_step5_ht_runtime_config(prepare) -> None:
         _step5_ht_runtime_applied = applied
 
 
+def _wait_ep8_reuse(buffer):
+    # The same native buffer is shared by all the layers and microbatches.
+    pending = getattr(buffer, "_step5_ep8_pending", None)
+    if pending is not None:
+        pending[0].synchronize()
+        buffer._step5_ep8_pending = None
+
+
+def _defer_ep8_sync(module, prepare):
+    # DeepEP async_finish stays False under DBO, ordering the scheduler
+    # communication stream after the native stream. Delay only the CPU wait.
+    if not module.dbo_enabled():
+        return
+    uid = module.dbo_current_ubatch_id()
+    buffer = prepare.buffer
+    assert getattr(buffer, "_step5_ep8_pending", None) is None
+    event = module.torch.cuda.current_stream().record_event()
+    buffer._step5_ep8_pending = (event, prepare._step5_ep8_inputs.pop(uid))
+
+
 def step5_ht_launch_config(prepare, original, *, combine=False):
     # Opt-in workaround for native EP8 HT backpressure plus CTA-barrier
     # deadlock. A queue must fit a whole channel to avoid its blocking wait;
@@ -84,9 +104,22 @@ def step5_ht_launch_config(prepare, original, *, combine=False):
     if recv_tokens and henvs.custom_ops_enabled():
         if prepare.num_dispatchers_ != 8 or original is None:
             raise ValueError("Step5 EP8 prefill queue requires the EP8 HT config")
-        config = type(original)(
-            prepare.buffer.num_sms, 4 if combine else 6, recv_tokens, 6, 128
-        )
+        if combine:
+            # Called after the DBO handoff, immediately before native combine.
+            _wait_ep8_reuse(prepare.buffer)
+        sms = prepare.buffer.num_sms
+        if getattr(prepare, "_step5_ep8_wide", False) and (sms, recv_tokens) == (60, 1280):
+            # 48 channels fit ceil(32768 / 48) = 683 tokens each. Keep the
+            # full-channel guarantee and the existing NVL size check below.
+            sms, recv_tokens = 96, 768
+            if not getattr(prepare.buffer, "_step5_wide_logged", False):
+                from vllm.logger import init_logger
+
+                init_logger("vllm.hcu.step5_deepep").info_once(
+                    "Step5 EP8 HT DBO: 48 channels, 768 receive tokens", scope="all"
+                )
+                prepare.buffer._step5_wide_logged = True
+        config = type(original)(sms, 4 if combine else 6, recv_tokens, 6, 128)
         required = config.get_nvl_buffer_size_hint(4096 * 2, 8)
         if required > prepare.buffer.num_nvl_bytes:
             required_mb = (required + 1024**2 - 1) // 1024**2
@@ -488,6 +521,16 @@ def ht_do_dispatch(
     ubatch_id = module.dbo_current_ubatch_id()
     pair_active = bool(module.dbo_enabled() and getattr(self, "_hcu_step5_overlap", False))
     buffer = self._hcu_step5_buffer_pair[ubatch_id] if pair_active else self.buffer
+    if (not hasattr(self, "_step5_ep8_inputs")
+            and getattr(self, "_hcu_step5_ep8_prefill_recv_tokens", 0)
+            and getattr(self, "sync_dbo_comm", False)
+            and not getattr(self, "_hcu_step5_fused_scatter_enabled", False)
+            and not hasattr(self, "_hcu_step5_buffer_pair")
+            and os.environ.get("HCU_STEP5_EP8_DEFER_SYNC") == "1"):
+        # This HT instance uses the same fence for dispatch and the upstream
+        # combine. Retain the corresponding inputs until the event completes.
+        self._step5_ep8_inputs = {}
+        self._sync_dbo_comm_if_needed = functools.partial(_defer_ep8_sync, module, self)
     if not hasattr(self, "_hcu_step5_pair_active"):
         self._hcu_step5_pair_active = {}
         self._hcu_step5_inflight = {}
@@ -511,6 +554,13 @@ def ht_do_dispatch(
     # Startup profiling runs unsplit even when DBO is configured. Retain the
     # same private-output allocation there so KV planning sees its live peak.
     self._hcu_dbo_private_output = bool(module.dbo_enabled() or reserve_profile_output)
+    # Choose once per dispatch, identically for all ranks and its combine.
+    # Do not choose by local receive size, which varies between ranks.
+    self._step5_ep8_wide = (
+        getattr(self, "_hcu_step5_ep8_prefill_recv_tokens", 0) == 1280
+        and module.dbo_enabled()
+        and os.environ.get("HCU_STEP5_EP8_HT_48CH") == "1"
+    )
     if reserve_profile_output:
         from vllm.logger import init_logger
 
@@ -520,15 +570,45 @@ def ht_do_dispatch(
         )
     has_scales = token_scales is not None
     async_layout = bool(getattr(self, "_hcu_step5_async_layout", False))
+    # The two microbatches may have different row counts. Keep this choice
+    # local to each dispatch. All ranks still call the original HT collective.
+    pipeline = (
+        self._step5_ep8_wide and self.num_dispatchers_ == 8
+        and hasattr(self, "_step5_ep8_inputs") and not async_layout
+        and os.environ.get("HCU_STEP5_EP8_HT_PIPELINE") == "1"
+    )
+    layout = None
+    if (
+        pipeline and num_experts == 352 and rank_topk_ids.ndim == 2
+        and rank_topk_ids.shape[1] == 8 and 4096 <= rank_topk_ids.shape[0] <= 16384
+        and rank_topk_ids.dtype in (module.torch.int64, module.torch.int32)
+        and rank_topk_ids.is_contiguous() and rank_topk_ids.is_cuda
+    ):
+        from .step5_ht_layout import ep8_layout
+
+        # Capture *after* the layout kernels so the native dispatch cannot
+        # consume partially written counts. The reuse fence retains the inputs.
+        layout = ep8_layout(rank_topk_ids)
+        if not getattr(self.buffer, "_step5_ep8_layout_logged", False):
+            from vllm.logger import init_logger
+
+            init_logger("vllm.hcu.step5_deepep").info_once(
+                "Step5 EP8 HT: compute-stream routing layout", scope="all"
+            )
+            self.buffer._step5_ep8_layout_logged = True
+    if ubatch_id == 1:
+        self._step5_ep8_pipeline = pipeline
     previous_event = module.dbo_get_previous_event(buffer.capture)
     module.dbo_yield_and_switch_from_compute_to_comm()
+    if getattr(self, "_hcu_step5_ep8_prefill_recv_tokens", 0):
+        _wait_ep8_reuse(buffer)
     (
         num_tokens_per_rank,
         num_tokens_per_rdma_rank,
         dispatch_expert_num_tokens,
         is_token_in_rank,
         event,
-    ) = buffer.get_dispatch_layout(
+    ) = layout if layout is not None else buffer.get_dispatch_layout(
         topk_idx=rank_topk_ids,
         num_experts=num_experts,
         previous_event=previous_event,
@@ -627,6 +707,16 @@ def ht_do_dispatch(
             token_data, expert_topk_ids, expert_topk_weights, event,
         ])
     else:
+        if hasattr(self, "_step5_ep8_inputs") and module.dbo_enabled():
+            from vllm.logger import init_logger
+
+            init_logger("vllm.hcu.step5_deepep").info_once(
+                "Step5 EP8 HT: defer host synchronization to buffer reuse", scope="all"
+            )
+            self._step5_ep8_inputs[ubatch_id] = (
+                tokens, token_scales, rank_topk_ids, rank_topk_weights,
+                num_tokens_per_rank, is_token_in_rank, dispatch_expert_num_tokens,
+            )
         self._sync_dbo_comm_if_needed()
     self.handles[module.dbo_current_ubatch_id()] = handle
     module.dbo_switch_to_compute_sync()
@@ -847,17 +937,26 @@ def ht_finalize_with_buffer_pair(
     apply_router_weight_on_input, weight_and_reduce_impl, do_async, original,
 ):
     uid = module.dbo_current_ubatch_id()
-    if not getattr(self, "_hcu_step5_pair_active", {}).get(uid, False):
+    pair = getattr(self, "_hcu_step5_pair_active", {}).get(uid, False)
+    pipeline = (
+        not pair and uid == 1 and do_async and module.dbo_enabled()
+        and getattr(self, "_step5_ep8_pipeline", False)
+    )
+    if not pair and not pipeline:
+        if hasattr(self, "_step5_ep8_inputs") and module.dbo_enabled():
+            # Another microbatch can dispatch while this one yields inside
+            # finalize. Never store both inputs in a single layer-wide slot.
+            self._step5_ep8_inputs[uid] = (fused_expert_output, self.handles[uid])
         return original(
             self, output, fused_expert_output, topk_weights, topk_ids,
             apply_router_weight_on_input, weight_and_reduce_impl, do_async,
         )
     if not do_async or not module.dbo_enabled():
         raise RuntimeError("Step5 buffer-pair overlap requires the asynchronous DBO finalizer")
-    buffer = self._hcu_step5_buffer_pair[uid]
+    buffer = self._hcu_step5_buffer_pair[uid] if pair else self.buffer
     handle = self.handles[uid]
     assert handle is not None
-    inflight = self._hcu_step5_inflight[uid]
+    inflight = self._hcu_step5_inflight[uid] if pair else [handle]
     inflight.append(fused_expert_output)
     if fused_expert_output.numel():
         if isinstance(weight_and_reduce_impl, module.TopKWeightAndReduceDelegate):
@@ -870,12 +969,40 @@ def ht_finalize_with_buffer_pair(
     inflight.append(fused_expert_output)
     previous_event = module.dbo_get_previous_event(buffer.capture)
     module.dbo_yield_and_switch_from_compute_to_comm()
+    if pipeline:
+        from vllm.v1.worker.ubatching import dbo_yield
+
+        # Move the second handoff ahead of combine(1). Microbatch 0 can
+        # enqueue its next attention while the inputs of 1 stay private.
+        if not getattr(buffer, "_step5_ep8_handoff_logged", False):
+            from vllm.logger import init_logger
+
+            init_logger("vllm.hcu.step5_deepep").info_once(
+                "Step5 EP8 HT: handoff before second combine", scope="all"
+            )
+            buffer._step5_ep8_handoff_logged = True
+        self._step5_ep8_inputs[uid] = inflight
+        dbo_yield()
     assert fused_expert_output.dtype == module.torch.bfloat16
     combined_x, _, event = buffer.combine(
         x=fused_expert_output, handle=handle, topk_weights=None,
         config=self._get_combine_config(), previous_event=previous_event,
-        async_finish=True, allocate_on_comm_stream=False,
+        async_finish=pair, allocate_on_comm_stream=False,
     )
+    if pipeline:
+        # Single HT buffer. Keep ROCm stream ordering, the deferred reuse
+        # fence and the copy into the caller-owned output. No second yield.
+        self._sync_dbo_comm_if_needed()
+        module.dbo_switch_to_compute()
+
+        def receive_second():
+            if event.event is not None:
+                event.current_stream_wait()
+            module.dbo_switch_to_comm()
+            output.copy_(combined_x, non_blocking=True)
+            module.dbo_switch_to_compute_sync()
+
+        return receive_second
     # Each ubatch has independent Buffer-owned scratch. Completion is carried
     # by the event; the shared-buffer CPU stream fence is unnecessary here.
     module.dbo_switch_to_compute()

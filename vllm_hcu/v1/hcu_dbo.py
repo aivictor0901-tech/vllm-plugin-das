@@ -369,6 +369,57 @@ def _patch_slicing() -> None:
     uu._slice_input_batch = _slice_input_batch
 
 
+def _make_reused_run(ur):
+    """Reuse two CPU threads per runner, never the step's contexts or tensors."""
+    from concurrent.futures import ThreadPoolExecutor, wait
+
+    from vllm.v1.worker.gpu import ubatch_utils as uu
+
+    pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="step5-dbo")
+
+    @torch.inference_mode()
+    def forward(model, ctx, inputs):
+        try:
+            # UBatchContext enters the current HIP context on every task.
+            with ctx:
+                return model(**inputs)
+        except BaseException:
+            # Do not strand the caller at startup if device setup fails.
+            ctx.ready_barrier.abort()
+            raise
+
+    def run(model, model_inputs, ubatch_state):
+        assert len(ubatch_state.slices) == len(ubatch_state.forward_contexts) == 2
+        contexts = uu.make_ubatch_contexts(
+            num_micro_batches=2,
+            comm_stream=ur.comm_stream,
+            compute_stream=uu.current_stream(),
+            forward_contexts=ubatch_state.forward_contexts,
+            ready_barrier=ur.ready_barrier,
+        )
+        with uu.override_forward_context(None), ur.sm_control:
+            inputs = [
+                uu.slice_model_inputs(model_inputs, part.token_slice)
+                for part in ubatch_state.slices
+            ]
+            jobs = []
+            try:
+                for ctx, inp in zip(contexts, inputs):
+                    jobs.append(pool.submit(forward, model, ctx, inp))
+                ur.ready_barrier.wait()
+                contexts[0].cpu_wait_event.set()
+                wait(jobs)
+            except BaseException:
+                ur.ready_barrier.abort()
+                for ctx in contexts:
+                    ctx.cpu_wait_event.set()
+                raise
+        # Submit order is microbatch order even when workers exchange tasks.
+        return uu.merge_ubatch_outputs([job.result() for job in jobs])
+
+    return run
+
+
 def install_runner(runner) -> None:
     """Per-runner hooks, once the ubatch runner and the model exist."""
     config = getattr(runner, "vllm_config", None)
@@ -407,6 +458,12 @@ def install_runner(runner) -> None:
     ur.prepare = prepare
 
     orig_run = ur.run
+    if (
+        os.environ.get("HCU_STEP5_DBO_REUSE_THREADS") == "1"
+        and getattr(ur, "num_ubatches", None) == 2
+    ):
+        orig_run = _make_reused_run(ur)
+        logger.info("Step5 DBO: reusing two CPU threads per runner")
     from vllm.utils.torch_utils import current_stream
 
     def run(model, model_inputs, ubatch_state):
