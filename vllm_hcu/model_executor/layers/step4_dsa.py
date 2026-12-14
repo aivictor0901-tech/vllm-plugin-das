@@ -69,6 +69,7 @@ from vllm_hcu.model_executor.layers.step4_dsa_kernels import (
     indexer_norm_rope,
     merge_split_states,
     prefill_indexer_logits,
+    prefill_pack_mode,
     prefill_sparse_meta,
     round_activations_e4m3,
     sparse_attention_decode,
@@ -155,6 +156,12 @@ INDEXER_Q_CHUNK = (
 PREFILL_FP8_INDEXER = henvs.optional_custom_op_enabled(
     os.environ.get("VLLM_STEP4_DSA_PREFILL_FP8_INDEXER", "1") == "1"
 )
+
+# Cap the live FP32 prefill matrix. Zero keeps the original one-shot path.
+PREFILL_SCORE_MIB = int(os.environ.get("HCU_STEP5_DSA_SCORE_MIB", "0"))
+if not 0 <= PREFILL_SCORE_MIB <= 4096:
+    raise ValueError("HCU_STEP5_DSA_SCORE_MIB must be in [0, 4096]")
+
 
 # Decode score width, in regions, for the CUDA-graph-captured path. A graph
 # replays the launch arguments it recorded, so the [rows, regions] score tensor
@@ -1923,6 +1930,15 @@ class Step4DSAImpl(AttentionImpl[Step4DSAMetadata]):
         self.num_kv_heads = num_kv_heads if num_kv_heads is not None else num_heads
         self.kv_cache_dtype = kv_cache_dtype
         self.attn_type = attn_type
+        self._release_eager_prefill_plan = False
+        if os.getenv("HCU_STEP5_RELEASE_EAGER_PREFILL_PLAN", "0") == "1":
+            config = get_current_vllm_config()
+            self._release_eager_prefill_plan = bool(
+                config.model_config.enforce_eager
+                and not config.parallel_config.enable_dbo
+            )
+            if self._release_eager_prefill_plan:
+                logger.info_once("step4 DSA: release consumed prefill plans in eager mode with DBO disabled")
 
         if BOLTOPS_STAGES:
             stages = _boltops_attention()
@@ -2267,6 +2283,23 @@ class Step4DSAImpl(AttentionImpl[Step4DSAMetadata]):
             del lse_p
             output[ndt:num_tokens] = out_p
 
+        if (
+            getattr(self, "_release_eager_prefill_plan", False)
+            and plan.prefill is not None
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            # A plan belongs to one attention invocation. Holding its packed
+            # regions and logical ids on every layer retains hundreds of MiB
+            # per layer and fragments the multi-GiB score allocations. Keep
+            # asynchronous consumers safe before dropping the Python owner.
+            if query.is_cuda:
+                stream = torch.cuda.current_stream(query.device)
+                tensors = (*plan.prefill, *(plan.decode or ()), plan.decode_seq_lens)
+                for tensor in tensors:
+                    if tensor is not None and tensor.is_cuda:
+                        tensor.record_stream(stream)
+            if getattr(layer, "step4_sparse_plan", None) is plan:
+                layer.step4_sparse_plan = None
         return output
 
 
@@ -2279,7 +2312,8 @@ class Step4SparsePlan:
     not interchangeable with those logical ids.
     """
 
-    prefill: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+    # FlashAttention consumes physical ids and counts only.
+    prefill: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor] | None = None
     decode: tuple[torch.Tensor, torch.Tensor] | None = None
     # Per-row context lengths for ``decode`` when its rows are query tokens of
     # a verify step rather than requests. None means one row per request, read
@@ -2350,6 +2384,18 @@ def _prefill_request_indices(
             num_warps=4,
         )
     return output
+
+
+def _prefill_tile_rows(tokens: int, width: int, groups: int, budget_mib: int) -> int:
+    """Use the largest power-of-two query tile within the FP32 budget."""
+    if not width or not budget_mib:
+        return 0
+    limit = (budget_mib << 20) // (4 * groups * width)
+    if limit >= tokens:
+        return 0
+    if not limit:
+        raise ValueError("DSA score budget cannot fit one query")
+    return 1 << (limit.bit_length() - 1)
 
 
 def build_plan(
@@ -2428,7 +2474,14 @@ def build_plan(
             attn_metadata.num_prefills,
             ndt,
         )
-        packed, counts, logical_ids = prefill_sparse_meta(
+        # FlashAttention only reads physical slots and counts. Match the
+        # tiled path, so the selector can write directly to the final plan.
+        direct = (
+            "prefill" in FLASH_ATTN_DSA_STAGES and PREFILL_FP8_INDEXER
+            and not DENSE_EQUIV and not INDEXER_Q_CHUNK and topk == 512
+            and prefill_pack_mode(prefill_logits.shape[1]) != 0
+        )
+        meta = prefill_sparse_meta(
             prefill_logits,
             q_positions.repeat(num_kv_groups),
             attn_metadata.block_table,
@@ -2436,8 +2489,10 @@ def build_plan(
             topk=topk,
             region_size=REGION_BLOCK_SIZE,
             regions_per_page=regions_per_page,
-            return_logical_ids=True,
+            return_logical_ids=not direct,
+            fp8_prefill_scores=direct,
         )
+        packed, counts, logical_ids = (*meta, None) if direct else meta
         plan.prefill = (
             packed,
             counts,
@@ -4435,10 +4490,19 @@ class Step4Indexer:
             from vllm_hcu.v1.step5_boundary import mark_indexer_boundary
             mark_indexer_boundary()
         self._update_summaries(sched, index_k, index_z)
-        prefill_logits, decode_logits, width = self._score(md, sched, index_q, weights)
+        tile = 0
+        if (PREFILL_SCORE_MIB and md.num_prefills and PREFILL_FP8_INDEXER
+                and not DENSE_EQUIV and not INDEXER_Q_CHUNK):
+            width = max((p.nscore for p in sched.requests if p.row >= md.num_decodes),
+                        default=0)
+            tile = _prefill_tile_rows(md.num_actual_tokens - md.num_decode_tokens,
+                                      width, self.num_kv_groups, PREFILL_SCORE_MIB)
+        prefill_logits, decode_logits, width = self._score(
+            md, sched, index_q, weights, skip_prefill=bool(tile)
+        )
 
         topk = max(width, 1) if DENSE_EQUIV else self.geometry.topk
-        attn.step4_sparse_plan = build_plan(
+        plan = build_plan(
             md,
             prefill_logits,
             decode_logits,
@@ -4449,6 +4513,9 @@ class Step4Indexer:
             decode_table=sched.tok_table if sched.spec else None,
             step_cache=state.step_cache,
         )
+        if tile:
+            plan.prefill = self._tiled_prefill(md, sched, index_q, weights, tile)
+        attn.step4_sparse_plan = plan
         state.finish_layer()
         return width
 
@@ -4831,12 +4898,61 @@ class Step4Indexer:
 
     # -- stage 3: scoring ---------------------------------------------------
 
+    def _tiled_prefill(self, md, sched, index_q, weights, tile):
+        """Score, select and pack before overwriting the same stream-local scratch."""
+        ndt = md.num_decode_tokens
+        tokens = md.num_actual_tokens - ndt
+        groups, topk = self.num_kv_groups, self.geometry.topk
+        plans = [p for p in sched.requests if p.row >= md.num_decodes]
+        width = max(p.nscore for p in plans)
+        logger.info_once("DSA tiled prefill active: Q=%d tile=%d regions=%d groups=%d",
+                         tokens, tile, width, groups, scope="all")
+        scores = torch.empty((groups * tile, width), dtype=torch.float32,
+                             device=index_q.device)
+        q8 = index_q[ndt:].to(torch.float8_e4m3fn)
+        weights = self._prescaled(weights[ndt:])
+        positions = md.positions[ndt:md.num_actual_tokens].to(torch.int32)
+        owners = _prefill_request_indices(md.query_start_loc, tokens, md.num_decodes,
+                                          md.num_prefills, ndt)
+        packed = positions.new_empty((groups * tokens, topk + 1))
+        counts = positions.new_empty(groups * tokens)
+        need_ids = "prefill" not in FLASH_ATTN_DSA_STAGES
+        logical = torch.empty_like(packed) if need_ids else None
+        for p in plans:
+            # Gather each request's region summaries once, outside the tile loop.
+            keys = self.state.summary[self.slot][p.score_slots] if p.nscore else None
+            for start in range(0, p.qlen, tile):
+                count = min(tile, p.qlen - start)
+                first = p.tok_start - ndt + start
+                span = slice(first, first + count)
+                block = scores[:groups * count, :max(1, p.nscore)]
+                if keys is not None:
+                    prefill_indexer_logits(
+                        q8[span], weights[span], keys,
+                        first_position=p.past + start, region_size=REGION_BLOCK_SIZE,
+                        out=block,
+                    )
+                # The selector masks all invisible columns, including zero history.
+                prefill_sparse_meta(
+                    block, positions[span].repeat(groups), md.block_table,
+                    owners[span].repeat(groups), topk=topk,
+                    regions_per_page=self.state.regions_per_page,
+                    return_logical_ids=need_ids, tile_rows=count, group_stride=tokens,
+                    fp8_prefill_scores=True,
+                    tile_out=(packed[first:], counts[first:],
+                              logical[first:] if need_ids else None),
+                )
+        _maybe_dump_prefill_plan(packed, counts, positions)
+        return packed, counts, logical, owners.repeat(groups)
+
     def _score(
         self,
         md: Step4DSAMetadata,
         sched: Step4DSASchedule,
         index_q: torch.Tensor,
         weights: torch.Tensor,
+        *,
+        skip_prefill: bool = False,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None, int]:
         """Per-request indexer scores, in the selector's group-major row order.
 
@@ -4864,7 +4980,7 @@ class Step4Indexer:
 
         if sched.spec:
             return self._score_spec(sched, index_q, weights)
-        weights = self._prescaled(weights)
+        weights = self._prescaled(weights[:num_decode_tokens] if skip_prefill else weights)
         if sched.decode:
             return self._score_decode(md, sched, index_q, weights)
 
@@ -4883,7 +4999,7 @@ class Step4Indexer:
                 device=device,
             )
         prefill_logits = None
-        if md.num_prefills > 0:
+        if md.num_prefills > 0 and not skip_prefill:
             # Only columns below a row's causal horizon are ever read by the
             # selector and the scorer writes all of them, so the zero fill is a
             # dead 128-256 MB store per layer -- except under DENSE_EQUIV, which
@@ -4908,7 +5024,7 @@ class Step4Indexer:
 
         prefill_q8 = None
         for plan in sched.requests:
-            if plan.nscore == 0:
+            if plan.nscore == 0 or (skip_prefill and plan.row >= num_decodes):
                 continue
             decode = plan.row < num_decodes
             if PREFILL_FP8_INDEXER and not decode and INDEXER_Q_CHUNK == 0:

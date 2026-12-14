@@ -45,6 +45,8 @@ layouts. Producer and consumer are both in this file, so the layout is ours to p
 
 
 import os
+from functools import lru_cache
+
 import torch
 import triton
 import triton.language as tl
@@ -1054,10 +1056,12 @@ def _prefill_indexer_logits_kernel(
         scores = tl.dot(query_tile, key_tile, out_dtype=tl.float32)
         accumulator += tl.maximum(scores, 0.0) * head_weight[:, None]
 
+    # LightOp ranks signed zeros by their bits. Match the Triton selector's
+    # numeric ties at the producer without reading the FP32 matrix again.
     rows = group * rows_per_group + queries
     tl.store(
         out_ptr + rows[:, None] * stride_out_row + keys[None, :],
-        accumulator,
+        tl.where(accumulator == 0.0, 0.0, accumulator),
         mask=query_ok[:, None] & key_ok[None, :],
     )
 
@@ -1467,6 +1471,81 @@ def _region_topk_ids_resident_kernel(
 
 
 @triton.jit
+def _prefill_top512_positions(scores, live, visible):
+    """Find the exact cutoff in FP32 and emit ties in logical region order.
+
+    The score producer canonicalizes signed zero. Invisible elements are -inf.
+    Each count fits in 16 bits for the supported widths (at most 16384).
+    """
+    totals = tl.sum(
+        (scores > 0.0).to(tl.int32) | ((scores == 0.0).to(tl.int32) << 16), 0
+    )
+    positive = totals & 0xFFFF
+    nonnegative = positive + (totals >> 16)
+
+    # ReLU often leaves a plateau at zero. Otherwise search one sign only.
+    lo = 0.0
+    hi = 0.0
+    nlo = nonnegative
+    nhi = positive
+    if positive > 512:
+        hi = tl.max(scores, 0)
+        nlo = positive
+        nhi = 0
+    elif nonnegative < 512:
+        lo = tl.min(tl.where(live, scores, 0.0), 0)
+        nlo = visible
+        nhi = nonnegative
+
+    # Interpolate in value space. A count of exactly K certifies the set,
+    # even when the pivot itself is not a member of the row.
+    exact = 0
+    steps = 0
+    while (hi > lo) & (steps < 16) & (exact == 0):
+        fraction = (nlo - 512.5) / (nlo - nhi)
+        mid = lo + (hi - lo) * tl.minimum(0.8, tl.maximum(0.2, fraction))
+        if (lo < mid) & (mid < hi):
+            count = tl.sum((scores >= mid).to(tl.int32), 0)
+            if count >= 512:
+                lo = mid
+                nlo = count
+                if count == 512:
+                    exact = 1
+            else:
+                hi = mid
+                nhi = count
+            steps += 1
+        else:
+            steps = 16
+
+    if exact == 0:
+        # Finish on ordered FP32 bits for ties, adjacent floats and outliers.
+        # The bracket never crosses zero, so int32 differences cannot overflow.
+        if hi > lo:
+            lb = lo.to(tl.int32, bitcast=True)
+            hb = hi.to(tl.int32, bitcast=True)
+            left = tl.where(lo < 0, lb ^ 0x7FFFFFFF, lb & 0x7FFFFFFF)
+            right = tl.where(hi < 0, hb ^ 0x7FFFFFFF, hb & 0x7FFFFFFF)
+            while right > left:
+                key = left + (right - left + 1) // 2
+                bits = tl.where(key < 0, key ^ 0x7FFFFFFF, key)
+                pivot = bits.to(tl.float32, bitcast=True)
+                above = tl.sum((live & (scores >= pivot)).to(tl.int32), 0)
+                if above >= 512:
+                    left = key
+                    lo = pivot
+                else:
+                    right = key - 1
+        greater = live & (scores > lo)
+        tied = live & (scores == lo)
+        remaining = 512 - tl.sum(greater.to(tl.int32), 0)
+        selected = greater | (tied & (tl.cumsum(tied.to(tl.int32), 0) <= remaining))
+    else:
+        selected = scores >= lo
+    return selected, tl.cumsum(selected.to(tl.int32), 0) - 1
+
+
+@triton.jit
 def _region_topk_pack_resident_kernel(
     logits_ptr,
     lengths_ptr,
@@ -1486,6 +1565,11 @@ def _region_topk_pack_resident_kernel(
     WRITE_LOGICAL_IDS: tl.constexpr,
     BLOCK_R: tl.constexpr,
     BLOCK_TOPK: tl.constexpr,
+    counts_ptr=None,
+    tile_rows=0,
+    group_stride=0,
+    APPEND_CURRENT: tl.constexpr = False,
+    VALUE_SEARCH: tl.constexpr = False,
 ) -> None:
     """Register-resident ``_region_topk_pack_kernel`` for prefill rows.
 
@@ -1497,19 +1581,34 @@ def _region_topk_pack_resident_kernel(
     Rows with ``visible <= topk`` take every visible region without reading scores.
     """
     row = tl.program_id(0)
-    visible = tl.load(lengths_ptr + row).to(tl.int32)
-    visible = tl.minimum(tl.maximum(visible, 0), seq_regions)
     q_position = tl.load(q_positions_ptr + row).to(tl.int32)
     request = tl.load(request_ptr + row).to(tl.int32)
-
-    # Padding only for [budget, topk), disjoint from the emit -- see
-    # ``_region_topk_ids_resident_kernel``.
-    budget = tl.minimum(topk, visible)
     slots = tl.arange(0, BLOCK_TOPK)
-    pad = (slots >= budget) & (slots < topk)
-    tl.store(out_ptr + row * stride_out_row + slots, -1, mask=pad)
-    if WRITE_LOGICAL_IDS:
-        tl.store(logical_out_ptr + row * stride_logical_row + slots, -1, mask=pad)
+    dst = row
+    if APPEND_CURRENT:
+        # This path only receives complete, causally bounded FP8 history.
+        # No temporary history tensor or separate append kernel is needed.
+        dst = (row // tile_rows) * group_stride + row % tile_rows
+        visible = tl.maximum(q_position // region_size, 0)
+        budget = tl.minimum(topk, visible)
+        current = tl.load(
+            block_table_ptr + request * stride_table_row + visible // regions_per_page
+        )
+        phys = current * regions_per_page + visible % regions_per_page
+        word = phys | ((q_position % region_size + 1) << PREFILL_REGION_VALID_SHIFT)
+        tl.store(counts_ptr + dst, budget + 1)
+        tl.store(out_ptr + dst * stride_out_row + budget, tl.where(current >= 0, word, -1))
+        # History, current, and padding must be disjoint even for empty rows.
+        if budget < topk:
+            tl.store(out_ptr + dst * stride_out_row + slots + 1, -1, mask=slots >= budget)
+    else:
+        visible = tl.load(lengths_ptr + row).to(tl.int32)
+        visible = tl.minimum(tl.maximum(visible, 0), seq_regions)
+        budget = tl.minimum(topk, visible)
+        pad = (slots >= budget) & (slots < topk)
+        tl.store(out_ptr + row * stride_out_row + slots, -1, mask=pad)
+        if WRITE_LOGICAL_IDS:
+            tl.store(logical_out_ptr + row * stride_logical_row + slots, -1, mask=pad)
     if visible <= 0:
         return
 
@@ -1518,6 +1617,11 @@ def _region_topk_pack_resident_kernel(
     if visible <= topk:
         selected = live
         positions = regions
+    elif VALUE_SEARCH:
+        scores = tl.load(
+            logits_ptr + row * stride_logits_row + regions, mask=live, other=-float("inf")
+        )
+        selected, positions = _prefill_top512_positions(scores, live, visible)
     else:
         scores = tl.load(logits_ptr + row * stride_logits_row + regions, mask=live, other=0.0)
         bits = scores.to(tl.int32, bitcast=True)
@@ -1578,7 +1682,7 @@ def _region_topk_pack_resident_kernel(
     packed = physical | (valid_tokens << PREFILL_REGION_VALID_SHIFT)
     packed = tl.where(pages >= 0, packed, -1)
     keep = selected & (positions < topk)
-    tl.store(out_ptr + row * stride_out_row + positions, packed, mask=keep)
+    tl.store(out_ptr + dst * stride_out_row + positions, packed, mask=keep)
     if WRITE_LOGICAL_IDS:
         tl.store(logical_out_ptr + row * stride_logical_row + positions, regions, mask=keep)
 
@@ -1816,6 +1920,10 @@ def _append_current_region_kernel(
     stride_table_row,
     stride_out_row,
     stride_ids_out_row,
+    tile_rows,
+    group_stride,
+    TILED: tl.constexpr,
+    SORT_AND_PACK: tl.constexpr,
     topk: tl.constexpr,
     region_size: tl.constexpr,
     regions_per_page: tl.constexpr,
@@ -1837,6 +1945,10 @@ def _append_current_region_kernel(
     carries a comment about this exact hazard, which suggests it was found the same way.
     """
     row = tl.program_id(0)
+    # Inputs are tile-local. Output pointers already include the token offset.
+    dst = row
+    if TILED:
+        dst = (row // tile_rows) * group_stride + row % tile_rows
     q_position = tl.load(q_positions_ptr + row).to(tl.int32)
     request = tl.load(request_ptr + row).to(tl.int32)
     current_region = tl.maximum(q_position // region_size, 0)
@@ -1846,20 +1958,43 @@ def _append_current_region_kernel(
     history = tl.load(
         history_ptr + row * stride_history_row + slots, mask=slots < topk, other=-1
     )
+    if SORT_AND_PACK:
+        # LightOp returns the exact set in unspecified order. Sort logical
+        # IDs before page lookup, keeping holes and the original sum order.
+        ordered = tl.sort(tl.where(history >= 0, history, 2147483647))
+        live = slots < history_count
+        regions = tl.where(live, ordered, 0)
+        pages = tl.load(
+            block_table_ptr + request * stride_table_row + regions // regions_per_page,
+            mask=live, other=-1,
+        )
+        physical = pages * regions_per_page + regions % regions_per_page
+        history = tl.where(
+            pages >= 0, physical | (region_size << PREFILL_REGION_VALID_SHIFT), -1
+        )
+        # The sorting network has exactly K lanes. Slot K is either the
+        # current region (below) or padding, never written by both stores.
+        if history_count < topk:
+            tl.store(out_ptr + dst * stride_out_row + topk, -1)
+            if WRITE_LOGICAL_IDS:
+                tl.store(ids_out_ptr + dst * stride_ids_out_row + topk, -1)
     tl.store(
-        out_ptr + row * stride_out_row + slots,
+        out_ptr + dst * stride_out_row + slots,
         history,
         mask=(slots < topk + 1) & (slots != history_count),
     )
 
     if WRITE_LOGICAL_IDS:
-        history_ids = tl.load(
-            history_ids_ptr + row * stride_history_ids_row + slots,
-            mask=slots < topk,
-            other=-1,
-        )
+        if SORT_AND_PACK:
+            history_ids = tl.where(live, regions, -1)
+        else:
+            history_ids = tl.load(
+                history_ids_ptr + row * stride_history_ids_row + slots,
+                mask=slots < topk,
+                other=-1,
+            )
         tl.store(
-            ids_out_ptr + row * stride_ids_out_row + slots,
+            ids_out_ptr + dst * stride_ids_out_row + slots,
             history_ids,
             mask=(slots < topk + 1) & (slots != history_count),
         )
@@ -1875,15 +2010,15 @@ def _append_current_region_kernel(
     )
     packed = physical | (valid_tokens << PREFILL_REGION_VALID_SHIFT)
     tl.store(
-        out_ptr + row * stride_out_row + history_count,
+        out_ptr + dst * stride_out_row + history_count,
         tl.where(page >= 0, packed, -1),
     )
     if WRITE_LOGICAL_IDS:
         tl.store(
-            ids_out_ptr + row * stride_ids_out_row + history_count,
+            ids_out_ptr + dst * stride_ids_out_row + history_count,
             tl.where(page >= 0, current_region, -1),
         )
-    tl.store(counts_ptr + row, history_count + 1)
+    tl.store(counts_ptr + dst, history_count + 1)
 
 
 @triton.jit
@@ -1980,6 +2115,50 @@ def _decode_pack_kernel(
         tl.store(out_ptr + row * stride_out_row + topk, 0, mask=count < topk)
 
 
+@lru_cache(maxsize=1)
+def _prefill_ragged_op():
+    from vllm.logger import init_logger
+
+    logger = init_logger("vllm.step5.step4_dsa")
+    try:
+        from lightop import op
+        from lightop.fuse_topk_transform import topk_transform_ragged_v2
+    except ImportError:
+        logger.warning("LightOp ragged TopK unavailable, using Triton prefill")
+        return None
+    if not hasattr(op, "topk_transform_ragged_v2_interface"):
+        logger.warning("LightOp lacks ragged TopK v2, using Triton prefill")
+        return None
+    logger.info("DSA prefill Top512 selected LightOp topk_transform_ragged_v2")
+    return topk_transform_ragged_v2
+
+
+def _lightop_prefill_ids(logits, lengths, topk):
+    # Smaller rows are faster in the register-resident Triton selector.
+    if (
+        topk != 512
+        or not 8192 < logits.shape[1] <= 131072
+        or not henvs.optional_custom_op_enabled()
+        or os.getenv("HCU_STEP5_DSA_PREFILL_LIGHTOP_TOPK", "0") != "1"
+    ):
+        return None
+    select = _prefill_ragged_op()
+    if select is None:
+        return None
+    ids = lengths.new_empty((logits.shape[0], topk))
+    select(logits, lengths, out_offsets=torch.zeros_like(lengths), out_indices=ids)
+    return ids
+
+
+def prefill_pack_mode(width: int) -> int:
+    # Restrict the register-resident path to tested row widths. Longer
+    # histories keep the existing LightOp / radix selection and score budget.
+    mode = os.getenv("HCU_STEP5_DSA_PREFILL_PACK", "0")
+    if mode == "2" and 1024 < width <= 16384:
+        return 2
+    return int(mode == "1" and 1024 < width <= 8192)
+
+
 def prefill_sparse_meta(
     logits: torch.Tensor,
     q_positions: torch.Tensor,
@@ -1990,6 +2169,10 @@ def prefill_sparse_meta(
     region_size: int = REGION_BLOCK_SIZE,
     regions_per_page: int,
     return_logical_ids: bool = False,
+    tile_out: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None = None,
+    tile_rows: int = 0,
+    group_stride: int = 0,
+    fp8_prefill_scores: bool = False,
 ) -> (
     tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 ):
@@ -2005,6 +2188,8 @@ def prefill_sparse_meta(
             than an error.
         request_indices: ``[rows]`` int32, which block-table row each score row uses.
             Defaults to all-zero, i.e. every row shares one table.
+        fp8_prefill_scores: Only enable for causal FP8 prefill scores with
+            canonical zeros and all visible history columns in bounds.
 
     Returns:
         ``(packed [rows, topk + 1] int32, region_counts [rows] int32)``, ready for
@@ -2019,11 +2204,54 @@ def prefill_sparse_meta(
     rows = int(logits.shape[0])
     if request_indices is None:
         request_indices = torch.zeros((rows,), device=logits.device, dtype=torch.int32)
+    if tile_out is None:
+        packed = torch.empty((rows, topk + 1), device=logits.device, dtype=torch.int32)
+        logical_ids = torch.empty_like(packed) if return_logical_ids else None
+        counts = packed.new_empty(rows)
+    else:
+        if not 0 < tile_rows <= group_stride or rows % tile_rows:
+            raise ValueError("invalid prefill tile layout")
+        packed, counts, logical_ids = tile_out
+        if return_logical_ids != (logical_ids is not None):
+            raise ValueError("inconsistent logical ids destination")
+        needed = (rows // tile_rows - 1) * group_stride + tile_rows
+        if any(t.shape[0] < needed for t in tile_out if t is not None):
+            raise ValueError("prefill tile exceeds destination")
+    mode = prefill_pack_mode(logits.shape[1])
+    if (
+        mode and fp8_prefill_scores and not return_logical_ids and topk == 512
+        and region_size == regions_per_page == 8
+        and rows > 0 and counts.stride(0) == 1 and packed.stride(1) == 1
+        and logits.dtype == torch.float32 and q_positions.stride(0) == 1
+        and henvs.optional_custom_op_enabled()
+        and logits.stride(1) == block_table.stride(1) == request_indices.stride(0) == 1
+    ):
+        from vllm.logger import init_logger
+
+        init_logger("vllm.step5.step4_dsa").info_once(
+            "Step5 FP8 prefill Top512: direct physical plan, mode=%d", mode, scope="all"
+        )
+        block_r = triton.next_power_of_2(logits.shape[1])
+        _region_topk_pack_resident_kernel[(rows,)](
+            logits, None, q_positions, block_table, request_indices, packed, None,
+            logits.shape[1], logits.stride(0), shared_table_stride(block_table),
+            packed.stride(0), 0, topk=topk, region_size=region_size,
+            regions_per_page=regions_per_page, WRITE_LOGICAL_IDS=False,
+            BLOCK_R=block_r, BLOCK_TOPK=topk, counts_ptr=counts,
+            tile_rows=tile_rows if tile_out is not None else rows,
+            group_stride=group_stride if tile_out is not None else rows,
+            APPEND_CURRENT=True, VALUE_SEARCH=mode == 2,
+            num_warps=2 if block_r <= 4096 else 4,
+        )
+        return packed, counts
     history_lengths = torch.div(
         q_positions.to(torch.int32), region_size, rounding_mode="floor"
     ).contiguous()
 
-    if return_logical_ids:
+    ids = _lightop_prefill_ids(logits, history_lengths, topk) if fp8_prefill_scores else None
+    if ids is not None:
+        history, logical_history = ids, None
+    elif return_logical_ids:
         history, logical_history = region_topk_pack(
             logits,
             history_lengths,
@@ -2050,13 +2278,6 @@ def prefill_sparse_meta(
         )
         logical_history = None
 
-    packed = torch.empty((rows, int(topk) + 1), device=logits.device, dtype=torch.int32)
-    logical_ids = (
-        torch.empty((rows, int(topk) + 1), device=logits.device, dtype=torch.int32)
-        if return_logical_ids
-        else None
-    )
-    counts = torch.empty((rows,), device=logits.device, dtype=torch.int32)
     _append_current_region_kernel[(rows,)](
         history,
         history if logical_history is None else logical_history,
@@ -2071,11 +2292,16 @@ def prefill_sparse_meta(
         shared_table_stride(block_table),
         packed.stride(0),
         packed.stride(0) if logical_ids is None else logical_ids.stride(0),
+        tile_rows,
+        group_stride,
+        TILED=tile_out is not None,
+        SORT_AND_PACK=ids is not None,
         topk=int(topk),
         region_size=int(region_size),
         regions_per_page=int(regions_per_page),
         WRITE_LOGICAL_IDS=return_logical_ids,
-        BLOCK_K=triton.next_power_of_2(int(topk) + 1),
+        BLOCK_K=int(topk) if ids is not None else triton.next_power_of_2(int(topk) + 1),
+        num_warps=1 if ids is not None else 4,
     )
     if return_logical_ids:
         return packed, counts, logical_ids
