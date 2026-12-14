@@ -46,6 +46,13 @@ class DeepEPAutoPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         self._use_low_latency_snapshot = False
         self._auto_experts: mk.FusedMoEExperts | None = None
 
+    @property
+    def _hcu_dbo_private_output(self) -> bool:
+        # HT sets this during dispatch, after begin_moe_call. The modular
+        # kernel reads the wrapper before writing the expert output. It
+        # must survive the yield to the other microbatch before combine.
+        return bool(getattr(self._current(), "_hcu_dbo_private_output", False))
+
     def begin_moe_call(self) -> bool:
         """Latch one delegate before the modular kernel queries its contract."""
 

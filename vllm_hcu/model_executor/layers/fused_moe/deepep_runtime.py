@@ -77,6 +77,24 @@ def _apply_step5_ht_runtime_config(prepare) -> None:
 
 
 def step5_ht_launch_config(prepare, original, *, combine=False):
+    # Opt-in workaround for native EP8 HT backpressure plus CTA-barrier
+    # deadlock. A queue must fit a whole channel to avoid its blocking wait;
+    # 512 only covers some routes and is not a general fix for 32K chunks.
+    recv_tokens = getattr(prepare, "_hcu_step5_ep8_prefill_recv_tokens", 0)
+    if recv_tokens and henvs.custom_ops_enabled():
+        if prepare.num_dispatchers_ != 8 or original is None:
+            raise ValueError("Step5 EP8 prefill queue requires the EP8 HT config")
+        config = type(original)(
+            prepare.buffer.num_sms, 4 if combine else 6, recv_tokens, 6, 128
+        )
+        required = config.get_nvl_buffer_size_hint(4096 * 2, 8)
+        if required > prepare.buffer.num_nvl_bytes:
+            required_mb = (required + 1024**2 - 1) // 1024**2
+            raise ValueError(
+                "Step5 EP8 prefill requires a larger DeepEP NVL buffer: "
+                f"need {required} bytes; set VLLM_DEEPEP_BUFFER_SIZE_MB>={required_mb}"
+            )
+        return config
     if not (
         getattr(prepare, "_hcu_step5_runtime_tuning_allowed", False)
         and henvs.custom_ops_enabled()

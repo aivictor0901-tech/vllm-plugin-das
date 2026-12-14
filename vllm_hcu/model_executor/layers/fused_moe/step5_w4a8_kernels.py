@@ -41,13 +41,15 @@ def _row_value(ptr, row, col, mask, I: tl.constexpr, LIMIT: tl.constexpr):
     )
 
 
-@triton.jit
+# Dispatch row counts vary by layer and request. Keep the loop bound out of
+# the JIT key so a warmed kernel also handles the next routing distribution.
+@triton.jit(do_not_specialize=["ROWS"])
 def activation_persistent(
     gateup,
     quant,
     scales,
     experts,
-    ROWS: tl.constexpr,
+    ROWS,
     I: tl.constexpr,
     BM: tl.constexpr,
     CH: tl.constexpr,
@@ -206,6 +208,9 @@ def small_permute(a, scale, ids, mapping, experts, out, global_experts=352, alig
 
 @triton.jit
 def _activation_row(gateup, quant, scales, row, I: tl.constexpr, BLOCK: tl.constexpr):
+    # HT can gather more than 699050 expert rows at I=1536. Promote
+    # before multiplying so gate/up addresses do not overflow signed int32.
+    row = row.to(tl.int64)
     col = tl.arange(0, BLOCK)
     g = tl.load(gateup + row * (2 * I) + col, col < I, other=0).to(tl.float32)
     u = tl.load(gateup + row * (2 * I) + I + col, col < I, other=0).to(tl.float32)
@@ -250,7 +255,9 @@ def _activation_routes(
             tl.store(scales + pad_row, 1.0, (pad_row < ROWS) & invalid)
 
 
-@triton.jit
+# These runtime extents must not create a new kernel for every receive size
+# (even when ADD_SHARED=False makes the shared extents dead parameters).
+@triton.jit(do_not_specialize=["M", "SHARED_START", "SHARED_ROWS"])
 def _weighted_output(
     a,
     inverse,
@@ -259,14 +266,14 @@ def _weighted_output(
     ids,
     output,
     shared,
-    M: tl.constexpr,
+    M,
     K: tl.constexpr,
     TOPK: tl.constexpr,
     GLOBAL_E: tl.constexpr,
     HAS_MAP: tl.constexpr,
     ADD_SHARED: tl.constexpr,
-    SHARED_START: tl.constexpr,
-    SHARED_ROWS: tl.constexpr,
+    SHARED_START,
+    SHARED_ROWS,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0)

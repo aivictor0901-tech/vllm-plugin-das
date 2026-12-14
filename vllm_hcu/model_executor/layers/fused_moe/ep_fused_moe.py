@@ -269,7 +269,7 @@ def ep_swiglustep_quant(cache1, sorted_weights, nvalid, rows, limit=7.0, q=None)
 
 
 def ep_swiglustep_quant_deepgemm(cache1, expert_ids, q, limit=7.0):
-    """LightOp Step5 activation/quantization for DeepGEMM's padded row layout.
+    """Step5 activation/quantization for DeepGEMM's padded row layout.
 
     ``q`` is caller-owned scratch; only per-row scales are allocated here.
     Input and output must be disjoint contiguous buffers. Negative expert ids
@@ -293,10 +293,26 @@ def ep_swiglustep_quant_deepgemm(cache1, expert_ids, q, limit=7.0):
         if (start < other + q.numel() * q.element_size()
                 and other < start + cache1.numel() * cache1.element_size()):
             raise ValueError("Step5 DeepGEMM activation input and output must not overlap")
-    from lightop.activation import step5_swiglustep_fp8_quant
+    from lightop import activation
 
-    return step5_swiglustep_fp8_quant(
-        cache1, expert_ids, output=q, limit=limit)
+    native = getattr(activation, "step5_swiglustep_fp8_quant", None)
+    if native is not None:
+        return native(cache1, expert_ids, output=q, limit=limit)
+
+    # Older LightOp wheels lack this Step5-specific API. Preserve the
+    # original post-SiLU clamp, BF16 rounding and padded-row semantics.
+    from vllm.logger import init_logger
+    init_logger(__name__).warning_once(
+        "LightOp lacks step5_swiglustep_fp8_quant; using the Step5 Triton activation."
+    )
+    scales = torch.empty((rows, 1), device=cache1.device, dtype=torch.float32)
+    if rows:
+        _ep_swiglustep_quant_deepgemm_kernel[(min(4096, triton.cdiv(rows, 2)),)](
+            q, scales, cache1, expert_ids, rows,
+            D=d, LIMIT=float(limit), DTYPE_MAX=torch.finfo(FP8).max,
+            BLOCK_M=2, CH=d // 3, num_warps=1, num_stages=1,
+        )
+    return q, scales
 
 
 def ep_masked_moe_sum(cache3, out, topk_ids, expert_map, scale=1.0, add=None, add_start=0):

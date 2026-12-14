@@ -300,6 +300,21 @@ def prepare_step5_deepep(method, layer, int4):
         fixed = prepare._fixed_use_low_latency
     if not local:
         ht, ll = prepare.ht_prepare_finalize, prepare.ll_prepare_finalize
+        # The HT queue protocol is shared by INT4 and FP8 expert layers.
+        # Restricting this to INT4 leaves the later FP8 layers on 256 slots.
+        if (
+            fixed is False and ht.num_dispatchers() == 8
+            and os.environ.get("VLLM_HCU_STEP5_W4A8_PROFILE") == "prefill"
+            and os.environ.get("HCU_STEP5_EP8_HT_RECV_TOKENS", "0") in ("512", "1280", "2048")
+        ):
+            ht._hcu_step5_ep8_prefill_recv_tokens = int(
+                os.environ["HCU_STEP5_EP8_HT_RECV_TOKENS"]
+            )
+            logger.info_once(
+                "Step5 EP8 prefill uses a %d-token DeepEP NVL receive queue (%s experts)",
+                ht._hcu_step5_ep8_prefill_recv_tokens,
+                "INT4" if int4 else "FP8",
+            )
     # INT8 dispatch is native. Channel FP8 remains FN, so use BF16 wire data
     # and the FN receiver quantizer instead of silently reinterpreting FNUZ.
     if fixed is not False:

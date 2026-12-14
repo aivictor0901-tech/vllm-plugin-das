@@ -89,7 +89,12 @@ def apply_to_module(module: ModuleType) -> bool:
 
     @functools.wraps(original_kwargs)
     def hcu_make_kwargs(self):
-        return framework_runtime.make_deep_ep_ht_kwargs(self, all2all.envs)
+        kwargs = framework_runtime.make_deep_ep_ht_kwargs(self, all2all.envs)
+        # The HT kernels read Buffer.num_sms, not the manager's budget.
+        # Apply it before buffer creation even when DBO never calls the
+        # dynamic SM setter; otherwise DeepEP silently keeps its default.
+        self.set_num_sms(self.num_sms)
+        return kwargs
 
     @functools.wraps(original_set_sms)
     def hcu_set_num_sms(self, num_sms):
