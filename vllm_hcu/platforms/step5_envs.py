@@ -38,6 +38,9 @@ def warn_ignored_step5_envs() -> None:
 
 
 ENVIRONMENT_VARIABLES = {
+    "VLLM_HCU_STEP5_HT_FFN_NORM_INT8": lambda: (
+        os.getenv("VLLM_HCU_STEP5_HT_FFN_NORM_INT8", "0") == "1"
+    ),
     "VLLM_HCU_STEP5_PREFILL_GATE_INT8": lambda: (
         os.getenv("VLLM_HCU_STEP5_PREFILL_GATE_INT8", "0") == "1"
     ),

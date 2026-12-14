@@ -75,6 +75,28 @@ def gemm_op():
 
 class Step5FP8HTExperts(DeepEPDeepGemmContiguousExperts):
     _hcu_step5_owner = True
+    _fp8_scratch = False
+
+    def workspace_shapes(self, M, N, K, topk, global_num_experts,
+                         local_num_experts, expert_tokens_meta, activation):
+        first, second, output = super().workspace_shapes(
+            M, N, K, topk, global_num_experts, local_num_experts,
+            expert_tokens_meta, activation,
+        )
+        if not self._fp8_scratch or (N, K) != (3072, 4096):
+            return first, second, output
+        # Both uses of workspace13 before the final reduction are one-byte
+        # tensors. Preserve the full aligned route bound and the BF16 output
+        # alias, which can require more bytes than either temporary.
+        aligned = first[0]
+        required_bytes = max(aligned * K, aligned * (N // 2), 2 * M * K)
+        first_rows = triton.cdiv(required_bytes, 2 * K)
+        if M == 262144:
+            logger.info_once(
+                "Step5 FP8 HT workspace13: aligned=%d, BF16 rows=%d, saved %.2f GiB",
+                aligned, first_rows, (aligned - first_rows) * K * 2 / 2**30,
+            )
+        return (first_rows, K), second, output
 
     @staticmethod
     def _supports_activation(activation):
@@ -98,6 +120,8 @@ class Step5FP8HTExperts(DeepEPDeepGemmContiguousExperts):
         rows = compute_aligned_M(topk_ids.shape[0], topk, e, self.ALIGNMENT, expert_tokens_meta)
         fused = getattr(expert_tokens_meta, "_hcu_step5_fused_scatter", None)
         if fused is None:
+            if self._fp8_scratch and hidden_states.element_size() != 1:
+                raise ValueError("Step5 FP8 HT scratch requires byte-sized inputs")
             gathered = _resize_cache(workspace13.view(hidden_states.dtype), (rows, k))
             aq, scales, indices, inverse, _ = deepgemm_moe_permute(
                 aq=hidden_states, aq_scale=self._ensure_2d_scale(a1q_scale),
@@ -332,6 +356,12 @@ def prepare_step5_deepep(method, layer, int4):
         ht.num_dispatchers(), fixed_use_low_latency=fixed,
         global_ht_token_bound=(method.moe.moe_parallel_config.pcp_size == 1
             or bool(getattr(method.moe, "_hcu_global_ht_token_bound", False))))
+    if (not int4 and backend == "deepep_high_throughput"
+            and quant.quant_dtype == torch.float8_e4m3fn
+            and quant.per_act_token_quant and quant.block_shape is None
+            and os.environ.get("HCU_STEP5_HT_FP8_WORKSPACE") == "1"):
+        experts.ht_experts._fp8_scratch = True
+        logger.info_once("Step5 DeepEP HT: FP8 scratch with BF16 output capacity")
     experts.process_weights_after_loading(layer)
     # A single HT scatter cache is reused across layers; last_use fences its
     # lifetime. DBO buffer pairs are deliberately outside this adapter.

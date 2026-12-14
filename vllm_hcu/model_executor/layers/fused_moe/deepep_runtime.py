@@ -681,6 +681,7 @@ def ht_receiver(
         expert_x, expert_x_scale = token_data, None
     if expert_topk_ids is None:
         raise RuntimeError("DeepEP HT dispatch did not return expert_topk_ids")
+    local_ids = expert_topk_ids
     expert_topk_ids = module.torch.where(
         expert_topk_ids == -1,
         num_experts - 1 if self.rank_expert_offset == 0 else 0,
@@ -693,6 +694,13 @@ def ht_receiver(
     # Counts were produced by this dispatch, after physical expert routing.
     # Consumers must still explicitly opt in before using them to shrink work.
     expert_tokens_meta._hcu_deepep_ht_local_counts = True
+    if (getattr(self, "_hcu_step5_ep8_prefill_recv_tokens", 0)
+            and os.environ.get("HCU_STEP5_HT_PERMUTE") == "1"
+            and module.dbo_enabled() and local_ids.shape[0] >= 4096):
+        # These are local physical IDs from the same dispatch as the counts.
+        # Bind them to the full converted tensor, never a slice or a remap.
+        local_ids.record_stream(module.torch.cuda.current_stream())
+        expert_tokens_meta._step5_local_routes = (expert_topk_ids, local_ids)
     ubatch_id = module.dbo_current_ubatch_id()
     if getattr(self, "_hcu_step5_fused_scatter_enabled", False):
         counts = tuple(expert_num_tokens_per_expert_list)

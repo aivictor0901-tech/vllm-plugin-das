@@ -254,6 +254,11 @@ MIXED_DENSE_DEQUANT = _MIXED_DENSE_SETTING == "dequant"
 # native heuristic selects its small-tile kernels; logical checkpoint rows,
 # channel scales and the single input-quantization boundary stay unchanged.
 # Other shard geometries retain their original 16-channel storage alignment.
+# Large TP1 prefill uses the native W8A8 GEMM with N padded to a multiple of 2048.
+_PREFILL_PAD2048 = (
+    os.getenv("HCU_STEP5_PREFILL_PAD2048") == "1"
+    and os.getenv("VLLM_HCU_STEP5_W4A8_PROFILE") == "prefill"
+)
 INT8_QKVG_PAD256 = henvs.optional_custom_op_enabled(
     os.environ.get("VLLM_STEP5_INT8_QKVG_PAD256", "1") == "1"
 )
@@ -270,6 +275,13 @@ INT8_ATTN_GATE_QUANT = henvs.optional_custom_op_enabled(
 # unsupported tensors fall back to the unfused torch chain.
 INT8_ATTN_NORM_QUANT = henvs.optional_custom_op_enabled(
     os.environ.get("VLLM_STEP5_INT8_ATTN_NORM_QUANT", "0") == "1"
+)
+
+# HT TP1 owns the complete FFN input on each DP rank. Reuse the existing
+# Add+GemmaNorm+INT8 producer for the shared projection, while returning the
+# BF16 normalized tensor to the router and routed experts.
+HT_FFN_NORM_INT8 = henvs.optional_custom_op_enabled(
+    os.environ.get("VLLM_HCU_STEP5_HT_FFN_NORM_INT8", "0") == "1"
 )
 
 # Keep the main head in INT8 storage, with skinny decode GEMM or native W8A8.
@@ -1408,12 +1420,16 @@ class Step5Attention(nn.Module):
         # its existing sixteen-channel alignment and replicated KV-head views.
         nq, ng = wq.shape[0], wg.shape[0]
         tuned = wq.shape[1] == 4096 and nq + ng == 3472 and INT8_QKVG_PAD256
-        align = 256 if tuned else 16
+        if _PREFILL_PAD2048 and wq.shape[1] == 4096 and nq + ng == 13888:
+            align = 2048
+            logger.info_once("Step5 TP1 prefill INT8 QKVG: N=13888 padded to 14336")
+        else:
+            align = 256 if tuned else 16
         n = ((nq + ng + align - 1) // align) * align
         fused = torch.zeros((n, wq.shape[1]), dtype=torch.int8, device=wq.device)
         scales = (
             torch.ones((n, 1), dtype=torch.float32, device=wq.device)
-            if tuned else torch.zeros((n, 1), dtype=torch.float32, device=wq.device)
+            if tuned or align == 2048 else torch.zeros((n, 1), dtype=torch.float32, device=wq.device)
         )
         wq.data, wg.data = fused[:nq], fused[nq:nq + ng]
         sq.data = scales[:nq].view(sq.shape)
@@ -1465,7 +1481,10 @@ class Step5Attention(nn.Module):
             logical_qkvg = nq + self.num_heads
             self.idx_off, self.idx_n = logical_qkvg, indexer_q.shape[0]
             logical_n = self.idx_off + self.idx_n
-            align = 256 if INT8_QKVG_PAD256 else 16
+            if _PREFILL_PAD2048 and k == 4096 and logical_n == 18512:
+                align = 2048
+            else:
+                align = 256 if INT8_QKVG_PAD256 else 16
             n = ((logical_n + align - 1) // align) * align
             fused = torch.zeros((n, k), dtype=torch.int8, device=indexer_q.device)
             scales = torch.ones((n, 1), dtype=torch.float32, device=indexer_q.device)
@@ -1804,6 +1823,10 @@ class FusedMoEBlock(nn.Module):
         self._step5_deepep = (uses_step5_deepep(vllm_config)
                              and vllm_config.parallel_config.enable_expert_parallel
                              and get_ep_group().world_size > 1)
+        self._step5_ht_norm_quant = (
+            HT_FFN_NORM_INT8 and self._step5_deepep and self.tp_size == 1
+            and vllm_config.parallel_config.all2all_backend == "deepep_high_throughput"
+        )
         # LL routed tokens are uniquely owned across TP. For the ordinary
         # replicated residual path, sum shared TP partials and restore routed
         # owners together in one TP collective instead of ReduceScatter + AG.
@@ -2056,7 +2079,8 @@ class FusedMoEBlock(nn.Module):
             return shared, routed
         shared_kwargs = {}
         if shared_x_and_scale_quanted is not None:
-            if (not (self.fold_shared_expert or self._step5_ll_fused_restore)
+            if (not (self.fold_shared_expert or self._step5_ll_fused_restore
+                     or self._step5_ht_norm_quant)
                     or input_is_sequence_parallel):
                 raise ValueError("shared Norm+INT8 requires an unsharded shared input")
             shared_kwargs = dict(
@@ -2504,6 +2528,7 @@ class Step5DecoderLayer(nn.Module):
             shared_quanted is None and INT8_ATTN_NORM_QUANT
             and self.compute_dtype == torch.bfloat16 and self.use_moe
             and (self.moe.fold_shared_expert or self.moe._step5_ll_fused_restore
+                 or self.moe._step5_ht_norm_quant
                  or getattr(self, "_step5_replicated_shared", False))
             and _can_fuse_int8_shared_expert(self.moe.share_expert)
         ):

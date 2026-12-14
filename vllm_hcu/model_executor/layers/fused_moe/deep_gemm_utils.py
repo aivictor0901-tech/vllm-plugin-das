@@ -597,6 +597,31 @@ def deepgemm_moe_permute(
         expert_tokens_meta=expert_tokens_meta,
     )
 
+    routes = getattr(expert_tokens_meta, "_step5_local_routes", None)
+    if (routes is not None and routes[0] is topk_ids
+            and getattr(expert_tokens_meta, "_hcu_step5_compact_rows", False)
+            and local_num_experts == 44 and align_used == 256 and H == 4096
+            and expert_tokens_meta.expert_num_tokens is not None
+            and routes[1].shape == topk_ids.shape
+            and topk_ids.shape == (aq.shape[0], 8)
+            and aq.dtype in (torch.int8, torch.float8_e4m3fn)
+            and aq_scale.dtype == torch.float32 and aq_scale.shape == (aq.shape[0], 1)
+            and aq_out is not None and aq_out.shape == (M_sum, H)
+            and aq_out.dtype == aq.dtype and aq.is_contiguous() and aq_out.is_contiguous()
+            and aq_scale.is_contiguous() and routes[1].is_contiguous()):
+        from .step5_ht_permute import permute
+
+        counts = expert_tokens_meta.expert_num_tokens
+        init_logger("vllm.hcu.step5_deepep").info_once(
+            "Step5 EP8 HT local route permutation active, dtype=%s", aq.dtype,
+        )
+        result = permute(aq, aq_scale, routes[1], counts, aq_out)
+        # Only this permutation initializes every inactive inverse slot to -1.
+        # Bind the fast reduction to this exact tensor, even if metadata is reused.
+        if aq.dtype == torch.int8:
+            expert_tokens_meta._step5_ht_inverse = result[3]
+        return result
+
     expert_start_loc = torch.empty(
         (local_num_experts), device=device, dtype=torch.int32
     )

@@ -57,6 +57,9 @@ def _make_experts_class(phase, backend="deepgemm"):
 
     op = require_gemm_op(backend)
     prefill_wasp = is_prefill and prefill_wasp_kernel() is not None
+    ht_wasp = prefill_wasp and os.getenv("STEP5_PREFILL_WASP") == "1"
+    ht_recip = os.getenv("HCU_STEP5_HT_WIDE_RECIP") == "1"
+    ht_reduce = os.getenv("HCU_STEP5_HT_REDUCE") == "1"
 
     def expert_gemm(a, b, output, indices, config):
         mode = config["MODE"]
@@ -292,6 +295,20 @@ def _make_experts_class(phase, backend="deepgemm"):
                     expert_tokens_meta=expert_tokens_meta,
                     aq_out=gathered,
                 )
+            # EP8 local HT permutation has 256-row expert boundaries, including
+            # the padded tail. Other dispatchers keep their existing mode.
+            local_ht = (
+                is_prefill and (N, K, topk) == (3072, 4096, 8)
+                and aligned % 256 == 0 and inverse is not None
+                and getattr(expert_tokens_meta, "_step5_ht_inverse", None) is inverse
+            )
+            if local_ht:
+                if ht_wasp:
+                    mode = 1006
+                init_logger("vllm.hcu.step5_deepep").info_once(
+                    "Step5 W4A8 local HT: mode=%d, WASP=%s, inverse reduction=%s",
+                    mode, ht_wasp, ht_reduce,
+                )
             indices = indices.to(torch.int32).contiguous()
             gateup = _resize_cache(workspace2, (aligned, N))
             expert_gemm(
@@ -315,6 +332,11 @@ def _make_experts_class(phase, backend="deepgemm"):
                     num_warps=4,
                 )
             elif hidden_states.shape[0] >= 1024 and N // 2 == 1536:
+                if local_ht and ht_recip:
+                    init_logger("vllm.hcu.step5_deepep").info_once(
+                        "Step5 W4A8 local HT: wide reciprocal for INT8 activation",
+                        scope="all",
+                    )
                 activation_persistent[(min(triton.cdiv(aligned, 8), 1024),)](
                     gateup,
                     intermediate,
@@ -324,6 +346,7 @@ def _make_experts_class(phase, backend="deepgemm"):
                     N // 2,
                     8,
                     512,
+                    WIDE_RECIP=local_ht and ht_recip,
                     num_warps=4,
                     enable_fp_fusion=False,
                 )
@@ -353,7 +376,9 @@ def _make_experts_class(phase, backend="deepgemm"):
             provider = getattr(ep_fused_moe, "shared_add_provider", None)
             addition = provider(output) if provider is not None else None
             shared, start = addition if addition is not None else (output, 0)
-            _weighted_output[(output.shape[0], triton.cdiv(K, 2048))](
+            local_reduce = local_ht and ht_reduce
+            block = K if local_reduce else 2048
+            _weighted_output[(output.shape[0], triton.cdiv(K, block))](
                 down,
                 inverse,
                 topk_weights,
@@ -369,7 +394,8 @@ def _make_experts_class(phase, backend="deepgemm"):
                 addition is not None,
                 start,
                 shared.shape[0] if addition is not None else 0,
-                2048,
+                block,
+                LOCAL_ROUTES=local_reduce,
                 num_warps=4,
                 enable_fp_fusion=False,
             )

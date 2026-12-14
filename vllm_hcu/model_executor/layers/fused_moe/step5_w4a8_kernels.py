@@ -41,6 +41,13 @@ def _row_value(ptr, row, col, mask, I: tl.constexpr, LIMIT: tl.constexpr):
     )
 
 
+@triton.jit
+def _quant_from_inv(value, inv):
+    quotient = (value.to(tl.float64) * inv).to(tl.float32)
+    rounded = libdevice.nearbyint(quotient)
+    return tl.minimum(tl.maximum(rounded, -127.0), 127.0).to(tl.int8)
+
+
 # Dispatch row counts vary by layer and request. Keep the loop bound out of
 # the JIT key so a warmed kernel also handles the next routing distribution.
 @triton.jit(do_not_specialize=["ROWS"])
@@ -55,6 +62,7 @@ def activation_persistent(
     CH: tl.constexpr,
     DENSE: tl.constexpr = False,
     LIMIT: tl.constexpr = 7.0,
+    WIDE_RECIP: tl.constexpr = False,
 ):
     tl.static_assert(I == 3 * CH)
     col = tl.arange(0, CH)
@@ -86,15 +94,24 @@ def activation_persistent(
                 q2 = libdevice.nearbyint(y2 * inv).to(tl.int8)
             else:
                 scale = tl.where(maximum > 0, maximum / 127.0, 1.0)
-                q0 = tl.minimum(
-                    tl.maximum(libdevice.nearbyint(y0 / scale[:, None]), -127.0), 127.0
-                ).to(tl.int8)
-                q1 = tl.minimum(
-                    tl.maximum(libdevice.nearbyint(y1 / scale[:, None]), -127.0), 127.0
-                ).to(tl.int8)
-                q2 = tl.minimum(
-                    tl.maximum(libdevice.nearbyint(y2 / scale[:, None]), -127.0), 127.0
-                ).to(tl.int8)
+                if WIDE_RECIP:
+                    # A float32 reciprocal can change INT8 rounding at half
+                    # integers. Share a float64 reciprocal across the row
+                    # and restore the original float32 quotient before RNE.
+                    inv = 1.0 / scale[:, None].to(tl.float64)
+                    q0 = _quant_from_inv(y0, inv)
+                    q1 = _quant_from_inv(y1, inv)
+                    q2 = _quant_from_inv(y2, inv)
+                else:
+                    q0 = tl.minimum(
+                        tl.maximum(libdevice.nearbyint(y0 / scale[:, None]), -127.0), 127.0
+                    ).to(tl.int8)
+                    q1 = tl.minimum(
+                        tl.maximum(libdevice.nearbyint(y1 / scale[:, None]), -127.0), 127.0
+                    ).to(tl.int8)
+                    q2 = tl.minimum(
+                        tl.maximum(libdevice.nearbyint(y2 / scale[:, None]), -127.0), 127.0
+                    ).to(tl.int8)
             tl.store(quant + offset, q0, mask=mask)
             tl.store(quant + offset + CH, q1, mask=mask)
             tl.store(quant + offset + 2 * CH, q2, mask=mask)
@@ -275,28 +292,40 @@ def _weighted_output(
     SHARED_START,
     SHARED_ROWS,
     BLOCK: tl.constexpr,
+    LOCAL_ROUTES: tl.constexpr = False,
 ):
     row = tl.program_id(0)
     cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     acc = tl.full((BLOCK,), 0, tl.float32)
     for slot in tl.static_range(0, TOPK):
-        e = tl.load(ids + row * TOPK + slot)
-        valid = (e >= 0) & (e < GLOBAL_E)
-        if HAS_MAP:
-            local = tl.load(mapping + e, mask=valid, other=-1)
-            valid = valid & (local >= 0)
-        pos = tl.load(inverse + row * TOPK + slot, mask=valid, other=-1)
-        # Padded all-local65536x8 routes can exceed2^31 elements at H4096.
-        # Promote before multiplying, not after an overflowing int32 product.
-        value = tl.load(
-            a + pos.to(tl.int64) * K + cols,
-            mask=valid & (pos >= 0) & (cols < K),
-            other=0,
-        ).to(tl.float32)
-        # DeepEP may leave inactive Top-K slots unspecified. Mask the weight
-        # as well as the value: 0 * NaN would otherwise poison a valid row.
-        w = tl.load(weights + row * TOPK + slot, mask=valid & (pos >= 0), other=0.)
-        acc += value * w
+        if LOCAL_ROUTES:
+            # A scalar branch skips both loads for remote experts. Inactive
+            # weights may contain NaNs. Preserve the original Top-K order.
+            pos = tl.load(inverse + row * TOPK + slot)
+            if pos >= 0:
+                value = tl.load(
+                    a + pos.to(tl.int64) * K + cols, cols < K, other=0
+                ).to(tl.float32)
+                w = tl.load(weights + row * TOPK + slot)
+                acc += value * w
+        else:
+            e = tl.load(ids + row * TOPK + slot)
+            valid = (e >= 0) & (e < GLOBAL_E)
+            if HAS_MAP:
+                local = tl.load(mapping + e, mask=valid, other=-1)
+                valid = valid & (local >= 0)
+            pos = tl.load(inverse + row * TOPK + slot, mask=valid, other=-1)
+            # Padded all-local65536x8 routes can exceed2^31 elements at H4096.
+            # Promote before multiplying, not after an overflowing int32 product.
+            value = tl.load(
+                a + pos.to(tl.int64) * K + cols,
+                mask=valid & (pos >= 0) & (cols < K),
+                other=0,
+            ).to(tl.float32)
+            # DeepEP may leave inactive Top-K slots unspecified. Mask the weight
+            # as well as the value: 0 * NaN would otherwise poison a valid row.
+            w = tl.load(weights + row * TOPK + slot, mask=valid & (pos >= 0), other=0.)
+            acc += value * w
     # Match the separate BF16 routed-output/shared-add rounding boundary.
     rounded = acc.to(output.dtype.element_ty)
     if ADD_SHARED:
