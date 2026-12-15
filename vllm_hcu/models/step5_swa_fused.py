@@ -208,6 +208,9 @@ def swa_qk_norm_rope_cache(
     else:
         num_slots = slot_mapping.shape[0]
     hb = heads_per_prog
+    # Prefill: 16 heads per program is faster than 8; keep 8 for small/decode.
+    if hb == _HEADS_PER_PROG and num_tokens >= 1024 and num_heads % 16 == 0:
+        hb = 16
     _swa_qk_norm_rope_cache_kernel[(num_tokens, num_heads // hb + num_kv_heads)](
         qkv,
         qkv.stride(0),

@@ -377,7 +377,7 @@ def _make_experts_class(phase, backend="deepgemm"):
             addition = provider(output) if provider is not None else None
             shared, start = addition if addition is not None else (output, 0)
             local_reduce = local_ht and ht_reduce
-            block = K if local_reduce else 2048
+            block = K if local_reduce else (4096 if (K % 4096 == 0 and output.shape[0] >= 1024) else 2048)
             _weighted_output[(output.shape[0], triton.cdiv(K, block))](
                 down,
                 inverse,
