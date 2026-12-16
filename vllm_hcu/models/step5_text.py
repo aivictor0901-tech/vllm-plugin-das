@@ -2292,6 +2292,25 @@ class Step5DecoderLayer(nn.Module):
                 self.self_attn._owner_projection_group = (
                     self.tp_group.world_size, self.tp_group.unique_name)
 
+        # TP1 HT already owns all rows. Reuse the local branch of the
+        # owner kernel without a gather or a separate FP32 FFN sum.
+        self._step5_ht_add_norm = (
+            self.use_moe and self.moe._step5_ht_norm_quant
+            and vllm_config.model_config.enforce_eager and config.hidden_size == 4096
+            and not self.moe.experts.moe_config.is_sequence_parallel
+            and not self.moe.fold_shared_expert
+            and os.getenv("HCU_STEP5_OWNER_ADD_NORM") == "1"
+            and os.getenv("VLLM_HCU_STEP5_PREFILL_NORM_INT8") == "1"
+        )
+        self._step5_ht_add = (
+            self.use_moe and self.moe._step5_ht_norm_quant
+            and self.fp32_residual_connection and vllm_config.model_config.enforce_eager
+            and os.getenv("HCU_STEP5_EP8_IPC_DISPATCH") == "1"
+            and os.getenv("HCU_STEP5_EP8_FP32_ADD") == "1"
+        )
+        if self._step5_ht_add_norm:
+            from vllm_hcu.model_executor.layers.fused_moe import step5_owner_add_norm
+
         self.input_layernorm = _fp32_gemma_rms_norm(
             config.hidden_size, config.rms_norm_eps
         )
@@ -2372,6 +2391,10 @@ class Step5DecoderLayer(nn.Module):
             hidden_states, input_is_sequence_parallel=input_is_sequence_parallel,
             shared_x_and_scale_quanted=shared_x_and_scale_quanted,
         )
+        if defer_owner_gather and self._step5_ht_add_norm:
+            assert shared_output is not None and residual is not None
+            logger.info_once("Step5 HT: fuse local FFN outputs into next INT8 norm")
+            return shared_output, routed_output, residual
         if getattr(self, "_step5_replicated_shared", False):
             assert residual is not None and orig_num_tokens is not None
             if defer_owner_gather and os.environ.get("HCU_STEP5_OWNER_ADD_NORM", "0") == "1":
@@ -2402,9 +2425,19 @@ class Step5DecoderLayer(nn.Module):
             ]
         if shared_output is None:
             return routed_output
-        combined = self._cast_for_residual(shared_output) + self._cast_for_residual(
-            routed_output
-        )
+        if (self._step5_ht_add and shared_output.ndim == 2
+                and shared_output.shape == routed_output.shape
+                and shared_output.shape[1] == 4096 and shared_output.shape[0] >= 4096
+                and shared_output.dtype == routed_output.dtype == torch.bfloat16
+                and shared_output.is_contiguous() and routed_output.is_contiguous()):
+            from vllm_hcu.model_executor.layers.fused_moe.step5_qcombine import add_experts
+
+            logger.info_once("Step5 DBO: fused FP32 expert add", scope="all")
+            combined = add_experts(shared_output, routed_output)
+        else:
+            combined = self._cast_for_residual(shared_output) + self._cast_for_residual(
+                routed_output
+            )
         if self.moe.fuse_all_reduce:
             combined = tensor_model_parallel_all_reduce(combined)
         return combined
@@ -2548,14 +2581,15 @@ class Step5DecoderLayer(nn.Module):
         ffn_output = self._forward_ffn(
             hidden_states,
             input_is_sequence_parallel=getattr(self, "_step5_replicated_shared", False),
-            residual=residual if getattr(self, "_step5_replicated_shared", False) else None,
+            residual=residual,
             orig_num_tokens=orig_num_tokens,
             shared_x_and_scale_quanted=shared_quanted,
             defer_owner_gather=defer_owner_gather,
         )
-        # finish_owner already added the local FP32 residual before gathering.
-        # Returning None prevents public forward/the model loop adding it twice.
-        return ffn_output, None if getattr(self, "_step5_replicated_shared", False) else residual
+        # The owner path has consumed the residual or carries it in the tuple.
+        if defer_owner_gather or getattr(self, "_step5_replicated_shared", False):
+            return ffn_output, None
+        return ffn_output, residual
 
 
 @support_torch_compile
@@ -2706,6 +2740,18 @@ class Step5Model(nn.Module):
                     and getattr(layer, "_step5_replicated_shared", False)
                     and self.layers[i + 1]._can_consume_owner_quant()
                 )
+                if (
+                    layer._step5_ht_add_norm and positions.ndim == 1
+                    and 4096 <= positions.shape[0] <= 16384
+                    and i + 1 < self.end_layer
+                ):
+                    # No BF16 norm payload is materialized. The next layer
+                    # must consume INT8 for both QKVG and the indexer.
+                    attn = self.layers[i + 1].self_attn
+                    defer_owner_gather = (
+                        attn.qkvg_int8_weight is not None
+                        and (attn.indexer is None or attn.indexer.pre_projected)
+                    )
                 hidden_states, residual = layer.forward_residual(
                     positions, hidden_states, residual,
                     owner_input=owner_input, defer_owner_gather=defer_owner_gather,

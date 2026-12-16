@@ -245,6 +245,14 @@ def apply_to_module(module: ModuleType) -> bool:
     @functools.wraps(destroy)
     def hcu_destroy(self):
         try:
+            qdispatch = getattr(self, "_step5_qdispatch", None)
+            if qdispatch is not None:
+                self._step5_qdispatch = None
+                qdispatch.close()
+            qcombine = getattr(self, "_step5_qcombine", None)
+            if qcombine is not None:
+                self._step5_qcombine = None
+                qcombine.ipc.close()
             _close_ipc_all_gather(self)
         finally:
             result = destroy(self)

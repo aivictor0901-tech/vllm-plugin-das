@@ -158,6 +158,12 @@ PREFILL_FP8_INDEXER = henvs.optional_custom_op_enabled(
 )
 
 # Cap the live FP32 prefill matrix. Zero keeps the original one-shot path.
+_DBO_SCORE_REUSE = (
+    os.environ.get("HCU_STEP5_EP8_DBO_SCRATCH") == "1"
+    and os.environ.get("VLLM_HCU_STEP5_W4A8_PROFILE") == "prefill"
+    and os.environ.get("HCU_STEP5_EP8_IPC_DISPATCH") == "1"
+    and henvs.custom_ops_enabled()
+)
 PREFILL_SCORE_MIB = int(os.environ.get("HCU_STEP5_DSA_SCORE_MIB", "0"))
 if not 0 <= PREFILL_SCORE_MIB <= 4096:
     raise ValueError("HCU_STEP5_DSA_SCORE_MIB must be in [0, 4096]")
@@ -2384,6 +2390,27 @@ def _prefill_request_indices(
             num_warps=4,
         )
     return output
+
+
+def _prefill_score_buffer(shape: tuple[int, int], *, dtype, device):
+    # Only HCU Step5 DBO shares an existing, single-lane compute workspace.
+    # Both score and TopK finish on that stream before the next handoff.
+    # No packed metadata or MoE output may alias this scratch.
+    if _DBO_SCORE_REUSE and PREFILL_SCORE_MIB:
+        from vllm.v1.worker import workspace as ws
+        from vllm.v1.worker.ubatching import dbo_enabled
+
+        if dbo_enabled() and ws.is_workspace_manager_initialized():
+            manager = ws.current_workspace_manager()
+            slots = getattr(manager, "_current_workspaces", None)
+            if (slots and getattr(manager, "_num_lanes", None) == 1
+                    and ws.dbo_current_ubatch_id() == 0):
+                buf = slots[0]
+                if (buf is not None and buf.device == device
+                        and buf.nbytes >= shape[0] * shape[1] * dtype.itemsize):
+                    logger.info_once("Step5 DBO: reuse existing score workspace", scope="all")
+                    return manager.get_simultaneous((shape, dtype))[0]
+    return torch.empty(shape, dtype=dtype, device=device)
 
 
 def _prefill_tile_rows(tokens: int, width: int, groups: int, budget_mib: int) -> int:
@@ -4907,8 +4934,9 @@ class Step4Indexer:
         width = max(p.nscore for p in plans)
         logger.info_once("DSA tiled prefill active: Q=%d tile=%d regions=%d groups=%d",
                          tokens, tile, width, groups, scope="all")
-        scores = torch.empty((groups * tile, width), dtype=torch.float32,
-                             device=index_q.device)
+        scores = _prefill_score_buffer(
+            (groups * tile, width), dtype=torch.float32, device=index_q.device
+        )
         q8 = index_q[ndt:].to(torch.float8_e4m3fn)
         weights = self._prescaled(weights[ndt:])
         positions = md.positions[ndt:md.num_actual_tokens].to(torch.int32)
@@ -5006,7 +5034,7 @@ class Step4Indexer:
             # relies on the zeros, and the old path with Q chunking (also fine,
             # kept zeroed for bisecting).
             alloc = (
-                torch.empty
+                _prefill_score_buffer
                 if PREFILL_FP8_INDEXER and not DENSE_EQUIV and INDEXER_Q_CHUNK == 0
                 else torch.zeros
             )

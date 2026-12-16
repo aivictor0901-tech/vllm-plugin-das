@@ -577,6 +577,45 @@ def ht_do_dispatch(
         and hasattr(self, "_step5_ep8_inputs") and not async_layout
         and os.environ.get("HCU_STEP5_EP8_HT_PIPELINE") == "1"
     )
+    if ubatch_id == 1:
+        self._step5_ep8_pipeline = pipeline
+    if (self._step5_ep8_wide and self.num_dispatchers_ == 8 and not pair_active
+            and hasattr(self, "_step5_ep8_inputs") and num_experts == 352
+            and os.environ.get("HCU_STEP5_EP8_IPC_DISPATCH") == "1"):
+        from vllm.distributed import get_ep_group
+        from vllm.logger import init_logger
+
+        comm = get_ep_group().device_communicator
+        sender = getattr(comm, "_step5_qdispatch", None)
+        if (sender is None or sender.rank != buffer.rank
+                or self.rank_expert_offset != sender.rank * 44
+                or getattr(comm, "_step5_qcombine", None) is None):
+            raise RuntimeError("Step5 IPC dispatch needs matching EP8 QCombine and physical ranks")
+        plan = sender.prepare(rank_topk_ids, ubatch_id)
+        early = ubatch_id == 0 and getattr(sender, "early_first", False)
+        if early:
+            # Only the first dispatch has no older microbatch in this step.
+            # Issue it before the other lane runs its dense attention prefix.
+            # prepare() already recorded a compute -> routing dependency.
+            sender.early_first = False
+            module.dbo_switch_to_comm()
+            sender.enqueue(plan, tokens, token_scales, rank_topk_ids, rank_topk_weights, 0)
+            module.dbo_switch_to_compute()
+            init_logger("vllm.hcu.step5_deepep").info_once(
+                "Step5 DBO: first IPC send queued before handoff", scope="all")
+        module.dbo_yield_and_switch_from_compute_to_comm()
+        if early:
+            data, ids, weights, counts, handle = sender.receive(plan, tokens, 0)
+        else:
+            data, ids, weights, counts, handle = sender.send(
+                plan, tokens, token_scales, rank_topk_ids, rank_topk_weights, ubatch_id)
+        self.handles[ubatch_id] = handle
+        module.dbo_switch_to_compute_sync()
+        init_logger("vllm.hcu.step5_deepep").info_once(
+            "Step5 EP8 HT: IPC dispatch active, dtype=%s", tokens.dtype, scope="all")
+        return lambda: self._receiver(
+            None, True, data, ids, num_experts, counts, weights, a1_scale,
+            quant_config, defer_input_quant=defer_input_quant)
     layout = None
     if (
         pipeline and num_experts == 352 and rank_topk_ids.ndim == 2
@@ -596,8 +635,6 @@ def ht_do_dispatch(
                 "Step5 EP8 HT: compute-stream routing layout", scope="all"
             )
             self.buffer._step5_ep8_layout_logged = True
-    if ubatch_id == 1:
-        self._step5_ep8_pipeline = pipeline
     previous_event = module.dbo_get_previous_event(buffer.capture)
     module.dbo_yield_and_switch_from_compute_to_comm()
     if getattr(self, "_hcu_step5_ep8_prefill_recv_tokens", 0):
@@ -763,7 +800,7 @@ def ht_receiver(
     quant_config,
     defer_input_quant,
 ):
-    if event.event is not None:
+    if event is not None and event.event is not None:
         event.current_stream_wait()
     if has_scales:
         expert_x, expert_x_scale = token_data
@@ -784,6 +821,27 @@ def ht_receiver(
     # Counts were produced by this dispatch, after physical expert routing.
     # Consumers must still explicitly opt in before using them to shrink work.
     expert_tokens_meta._hcu_deepep_ht_local_counts = True
+    if (self.num_dispatchers_ == 8 and len(expert_num_tokens_per_expert_list) == 44
+            and os.getenv("HCU_STEP5_EP8_WORKSPACE_ROWS", "0") != "0"):
+        # Use the same per-expert alignment as compute_aligned_M. These
+        # physical counts are already on the host, including IPC dispatch.
+        expert_tokens_meta._step5_ht_rows = max(256, sum(
+            ((n + 255) // 256) * 256 for n in expert_num_tokens_per_expert_list
+        ))
+    if (event is None and getattr(self, "_step5_ep8_wide", False)
+            and module.dbo_enabled() and self.num_dispatchers_ == 8):
+        from vllm.distributed import get_ep_group
+
+        comm = get_ep_group().device_communicator
+        sender = getattr(comm, "_step5_qdispatch", None)
+        slots = getattr(sender, "outputs", None)
+        if slots is not None:
+            # The dispatch -> compute wait for this lane follows the prior
+            # combine on the same comm stream, so its slot can now be reused.
+            lane = slots[module.dbo_current_ubatch_id()]
+            expert_tokens_meta._step5_private_out = lane[:expert_x.shape[0]]
+            if getattr(sender, "fuse_push", False):
+                expert_tokens_meta._step5_push_slot = lane
     if (getattr(self, "_hcu_step5_ep8_prefill_recv_tokens", 0)
             and os.environ.get("HCU_STEP5_HT_PERMUTE") == "1"
             and module.dbo_enabled() and local_ids.shape[0] >= 4096):
@@ -939,10 +997,20 @@ def ht_finalize_with_buffer_pair(
     uid = module.dbo_current_ubatch_id()
     pair = getattr(self, "_hcu_step5_pair_active", {}).get(uid, False)
     pipeline = (
-        not pair and uid == 1 and do_async and module.dbo_enabled()
-        and getattr(self, "_step5_ep8_pipeline", False)
+        not pair and uid == 1 and do_async
+        and getattr(self, "_step5_ep8_pipeline", False) and module.dbo_enabled()
     )
-    if not pair and not pipeline:
+    qcombine = None
+    if (not pair and do_async and getattr(self, "_step5_ep8_wide", False)
+            and hasattr(self, "_step5_ep8_inputs") and module.dbo_enabled()
+            and os.environ.get("HCU_STEP5_EP8_INT8_COMBINE") == "1"):
+        from vllm.distributed import get_ep_group
+
+        qcombine = getattr(get_ep_group().device_communicator, "_step5_qcombine", None)
+    pending = getattr(fused_expert_output, "_step5_push", None)
+    if pending is not None and qcombine is None:
+        raise RuntimeError("Deferred W4A8 reduction requires the IPC combine finalizer")
+    if not pair and not pipeline and qcombine is None:
         if hasattr(self, "_step5_ep8_inputs") and module.dbo_enabled():
             # Another microbatch can dispatch while this one yields inside
             # finalize. Never store both inputs in a single layer-wide slot.
@@ -958,7 +1026,9 @@ def ht_finalize_with_buffer_pair(
     assert handle is not None
     inflight = self._hcu_step5_inflight[uid] if pair else [handle]
     inflight.append(fused_expert_output)
-    if fused_expert_output.numel():
+    if pending is not None:
+        del fused_expert_output._step5_push
+    elif fused_expert_output.numel():
         if isinstance(weight_and_reduce_impl, module.TopKWeightAndReduceDelegate):
             weight_and_reduce_impl = module.TopKWeightAndReduceContiguous()
         fused_expert_output = weight_and_reduce_impl.apply(
@@ -981,9 +1051,35 @@ def ht_finalize_with_buffer_pair(
                 "Step5 EP8 HT: handoff before second combine", scope="all"
             )
             buffer._step5_ep8_handoff_logged = True
-        self._step5_ep8_inputs[uid] = inflight
+        if qcombine is None:
+            self._step5_ep8_inputs[uid] = inflight
         dbo_yield()
     assert fused_expert_output.dtype == module.torch.bfloat16
+    if qcombine is not None:
+        # IPC combine owns its scratch. Keep the native dispatch fence
+        # pending until the next native buffer use. The producer event
+        # orders the expert writes before the communication stream.
+        previous_event.current_stream_wait()
+        if buffer.rank != qcombine.rank:
+            raise RuntimeError("DeepEP and EP rank order differ")
+        combined_x = qcombine.run(fused_expert_output, handle, out=output, pending=pending)
+        # Retain only the tensors used on this stream. The receiver still
+        # orders the caller's compute stream after all destination writes.
+        stream = module.torch.cuda.current_stream()
+        for tensor in (fused_expert_output, handle[0], handle[3], handle[4], combined_x):
+            tensor.record_stream(stream)
+        module.dbo_switch_to_compute()
+
+        def receive_quant():
+            module.dbo_switch_to_comm()
+            if combined_x is not output:
+                output.copy_(combined_x, non_blocking=True)
+            if pipeline:
+                module.dbo_switch_to_compute_sync()
+            else:
+                module.dbo_yield_and_switch_from_comm_to_compute()
+
+        return receive_quant
     combined_x, _, event = buffer.combine(
         x=fused_expert_output, handle=handle, topk_weights=None,
         config=self._get_combine_config(), previous_event=previous_event,

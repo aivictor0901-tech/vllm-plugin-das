@@ -1450,6 +1450,29 @@ class FusedMoEKernelModularImpl:
         if M_full == 0:
             return torch.empty_like(a1q, dtype=in_dtype)
 
+        if (getattr(expert_tokens_meta, "_step5_ht_rows", None) is not None
+                and getattr(self.fused_experts, "_hcu_step5_owner", False)
+                and getattr(self.fused_experts, "_fixed_use_low_latency", None) is False
+                and self.moe_parallel_config.all2all_backend == "deepep_high_throughput"
+                and (N, K, top_k, global_num_experts, local_num_experts)
+                == (3072, 4096, 8, 352, 44)
+                and in_dtype == torch.bfloat16 and a1q_scale is not None
+                and a1q_scale.numel() == M_full and not apply_router_weight_on_input
+                and getattr(expert_tokens_meta, "_hcu_step5_fused_scatter", None) is None
+                and getattr(self.fused_experts, "_lora_context", None) is None):
+            from vllm_hcu.model_executor.layers.fused_moe.step5_ht_workspace import (
+                run_bounded_ht,
+            )
+
+            ht = self.fused_experts.ht_experts
+            if ((a1q.dtype == torch.int8 and getattr(ht, "_hcu_step5_w4a8", False))
+                    or (a1q.dtype == torch.float8_e4m3fn and getattr(ht, "_fp8_scratch", False))):
+                return run_bounded_ht(
+                    self.fused_experts, current_workspace_manager(), a1q, a1q_scale,
+                    w1, w2, topk_weights, topk_ids, activation, expert_map,
+                    expert_tokens_meta, int(os.environ["HCU_STEP5_EP8_WORKSPACE_ROWS"]),
+                )
+
         M_chunk = M_full
         private_native_ep_output = False
         chunk_provider = _step5_ep_chunk_provider(self.fused_experts, a1q, w1, w2)
@@ -1504,7 +1527,12 @@ class FusedMoEKernelModularImpl:
         if getattr(self.prepare_finalize, "_hcu_dbo_private_output", False):
             # HT yields before combine. Even disjoint views in this step's
             # shared workspace can be overwritten by the next microbatch.
-            fused_out = torch.empty_like(fused_out)
+            ipc_out = getattr(expert_tokens_meta, "_step5_private_out", None)
+            if (ipc_out is not None and ipc_out.shape == fused_out.shape
+                    and ipc_out.device == fused_out.device and ipc_out.dtype == fused_out.dtype):
+                fused_out = ipc_out
+            else:
+                fused_out = torch.empty_like(fused_out)
         elif private_native_ep_output:
             # A mixed-size native step needs scratch reuse to avoid a second
             # M*topk*K allocation instead of this much smaller M*K result.

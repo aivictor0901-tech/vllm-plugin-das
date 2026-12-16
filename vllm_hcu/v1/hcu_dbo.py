@@ -466,6 +466,20 @@ def install_runner(runner) -> None:
         logger.info("Step5 DBO: reusing two CPU threads per runner")
     from vllm.utils.torch_utils import current_stream
 
+    quant_combine = (
+        os.environ.get("HCU_STEP5_EP8_INT8_COMBINE") == "1"
+        and pc.all2all_backend == "deepep_high_throughput"
+        and pc.enable_expert_parallel
+        and pc.tensor_parallel_size == pc.pipeline_parallel_size == 1
+        and config.model_config.get_hidden_size() == 4096
+        and pc.data_parallel_size == pc.data_parallel_size_local == 8
+        and getattr(ur, "num_ubatches", None) == 2
+        and config.scheduler_config.max_num_batched_tokens == 32768
+        and os.environ.get("HCU_STEP5_EP8_HT_RECV_TOKENS") == "1280"
+        and os.environ.get("HCU_STEP5_EP8_HT_48CH") == "1"
+        and os.environ.get("HCU_STEP5_EP8_DEFER_SYNC") == "1"
+    )
+
     def run(model, model_inputs, ubatch_state):
         # run() hands vLLM's thread-local current_stream() to the microbatch
         # threads as their compute stream, and switching to it sets their
@@ -477,6 +491,34 @@ def install_runner(runner) -> None:
         if current_stream() != real:
             torch.cuda.set_stream(real)
         assert ur.comm_stream.device == real.device, (ur.comm_stream, real)
+        if quant_combine:
+            from vllm.distributed import get_ep_group
+
+            ep = get_ep_group()
+            comm = ep.device_communicator
+            if (ep.world_size == 8 and comm is not None
+                    and getattr(comm, "_step5_qcombine", None) is None):
+                from vllm_hcu.model_executor.layers.fused_moe.step5_qcombine import QCombine
+
+                comm._step5_qcombine = QCombine(ep, real.device)
+                logger.info("Step5 EP8 HT DBO: INT8 combine, 128 channels per scale")
+                if os.environ.get("HCU_STEP5_EP8_IPC_DISPATCH") == "1":
+                    from vllm_hcu.model_executor.layers.fused_moe.step5_qdispatch import QDispatch
+
+                    comm._step5_qdispatch = QDispatch(ep, real.device)
+                    if os.environ.get("HCU_STEP5_EP8_DBO_SCRATCH") == "1":
+                        sender = comm._step5_qdispatch
+                        # Each lane owns its BF16 output until combine consumes it.
+                        # Reuse the same storage for unweighted GEMM rows when
+                        # possible. Skewed layers can use the regular reduction.
+                        sender.fuse_push = os.getenv("HCU_STEP5_EP8_FUSED_PUSH") == "1"
+                        rows = sender.ROWS + (65536 if sender.fuse_push else 0)
+                        sender.outputs = torch.empty(
+                            (2, rows, 4096), device=real.device, dtype=torch.bfloat16)
+                        logger.info("Step5 DBO: private IPC output slots ready")
+            sender = getattr(comm, "_step5_qdispatch", None)
+            if sender is not None:
+                sender.early_first = os.environ.get("HCU_STEP5_EP8_EARLY_FIRST") == "1"
         return orig_run(model, model_inputs, ubatch_state)
 
     ur.run = run

@@ -1503,7 +1503,13 @@ def _prefill_top512_positions(scores, live, visible):
     steps = 0
     while (hi > lo) & (steps < 16) & (exact == 0):
         fraction = (nlo - 512.5) / (nlo - nhi)
-        mid = lo + (hi - lo) * tl.minimum(0.8, tl.maximum(0.2, fraction))
+        # Dampen the interpolation slightly. Exact cutoff verification and
+        # the ordered-bit fallback continue to decide the final set.
+        if scores.shape[0] >= 2048 and scores.shape[0] <= 8192:
+            fraction = tl.minimum(0.9, tl.maximum(0.1, 0.1 + 0.8 * fraction))
+        else:
+            fraction = tl.minimum(0.8, tl.maximum(0.2, fraction))
+        mid = lo + (hi - lo) * fraction
         if (lo < mid) & (mid < hi):
             count = tl.sum((scores >= mid).to(tl.int32), 0)
             if count >= 512:
@@ -1612,6 +1618,19 @@ def _region_topk_pack_resident_kernel(
     if visible <= 0:
         return
 
+    if APPEND_CURRENT and VALUE_SEARCH and BLOCK_R >= 2048 and BLOCK_R <= 8192:
+        if visible <= topk:
+            valid = slots < visible
+            page = tl.load(
+                block_table_ptr + request * stride_table_row + slots // regions_per_page,
+                mask=valid, other=-1,
+            )
+            physical = page * regions_per_page + slots % regions_per_page
+            packed = physical | (region_size << PREFILL_REGION_VALID_SHIFT)
+            tl.store(out_ptr + dst * stride_out_row + slots,
+                     tl.where(page >= 0, packed, -1), mask=valid)
+            return
+
     regions = tl.arange(0, BLOCK_R)
     live = regions < visible
     if visible <= topk:
@@ -1676,9 +1695,13 @@ def _region_topk_pack_resident_kernel(
         other=0,
     )
     physical = pages * regions_per_page + safe_regions % regions_per_page
-    valid_tokens = tl.minimum(
-        tl.maximum(q_position + 1 - safe_regions * region_size, 0), region_size
-    )
+    if APPEND_CURRENT and VALUE_SEARCH and BLOCK_R >= 2048 and BLOCK_R <= 8192:
+        # The current, possibly partial region has already been appended.
+        valid_tokens = region_size
+    else:
+        valid_tokens = tl.minimum(
+            tl.maximum(q_position + 1 - safe_regions * region_size, 0), region_size
+        )
     packed = physical | (valid_tokens << PREFILL_REGION_VALID_SHIFT)
     packed = tl.where(pages >= 0, packed, -1)
     keep = selected & (positions < topk)
@@ -2241,7 +2264,7 @@ def prefill_sparse_meta(
             tile_rows=tile_rows if tile_out is not None else rows,
             group_stride=group_stride if tile_out is not None else rows,
             APPEND_CURRENT=True, VALUE_SEARCH=mode == 2,
-            num_warps=2 if block_r <= 4096 else 4,
+            num_warps=1 if mode == 2 and block_r == 2048 else (2 if block_r <= 4096 else 4),
         )
         return packed, counts
     history_lengths = torch.div(

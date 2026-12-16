@@ -337,7 +337,10 @@ def _make_experts_class(phase, backend="deepgemm"):
                         "Step5 W4A8 local HT: wide reciprocal for INT8 activation",
                         scope="all",
                     )
-                activation_persistent[(min(triton.cdiv(aligned, 8), 1024),)](
+                blocks = triton.cdiv(aligned, 8)
+                if not (local_ht and ht_recip):
+                    blocks = min(blocks, 1024)
+                activation_persistent[(blocks,)](
                     gateup,
                     intermediate,
                     a_scale,
@@ -360,14 +363,6 @@ def _make_experts_class(phase, backend="deepgemm"):
                     triton.next_power_of_2(N // 2),
                     num_warps=4,
                 )
-            down = _resize_cache(workspace2, (aligned, K))
-            expert_gemm(
-                (intermediate, a_scale),
-                (self._deepgemm_w2, self.w2_scale),
-                down,
-                indices,
-                config={"MODE": mode},
-            )
             # Same provider/state protocol as FP8 fused experts. It declines
             # while DP-pipe owns combine or shared output is not ready. The
             # existing finalize hook then avoids a second shared addition.
@@ -377,6 +372,28 @@ def _make_experts_class(phase, backend="deepgemm"):
             addition = provider(output) if provider is not None else None
             shared, start = addition if addition is not None else (output, 0)
             local_reduce = local_ht and ht_reduce
+            # Only defer this local Top8 reduction for the exact private
+            # output object returned to the async IPC finalizer. Its view
+            # carries the pending inputs across the DBO handoff.
+            slot = getattr(expert_tokens_meta, "_step5_push_slot", None)
+            defer = (
+                local_reduce and slot is not None and addition is None
+                and output is expert_tokens_meta._step5_private_out
+                and fused_scatter is None and aligned <= slot.shape[0]
+                and topk_weights.shape == inverse.shape == (output.shape[0], 8)
+                and topk_weights.is_contiguous() and inverse.is_contiguous()
+            )
+            down = slot[:aligned] if defer else _resize_cache(workspace2, (aligned, K))
+            expert_gemm(
+                (intermediate, a_scale),
+                (self._deepgemm_w2, self.w2_scale),
+                down,
+                indices,
+                config={"MODE": mode},
+            )
+            if defer:
+                output._step5_push = (down, inverse, topk_weights)
+                return
             block = K if local_reduce else (4096 if (K % 4096 == 0 and output.shape[0] >= 1024) else 2048)
             _weighted_output[(output.shape[0], triton.cdiv(K, block))](
                 down,
