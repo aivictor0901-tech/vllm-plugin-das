@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Optional Fabric fast path for the two validated uniform Step5 Decode shapes."""
+"""Optional Fabric fast path for uniform Step5 DP collectives."""
 
 from __future__ import annotations
 
@@ -9,6 +9,12 @@ import torch
 
 from vllm_hcu.platforms import envs as henvs
 from vllm_hcu.runtime_compat.step5 import is_step5_config
+
+# Per-rank payload: quantized activations, Top8 weights and IDs, one FP32 scale.
+_PACKED_BYTES = frozenset(
+    rows * (4096 + 8 * (4 + id_bytes) + 4)
+    for rows in (16, 64) for id_bytes in (4, 8)
+)
 
 
 class Step5DPFabricProxy:
@@ -41,7 +47,8 @@ class Step5DPFabricProxy:
             and self._group_depth == 0
             and inp.dtype == torch.uint8
             and inp.ndim == 1
-            and inp.numel() in (66624, 266496)
+            and inp.numel() in _PACKED_BYTES
+            and out.dtype == inp.dtype and out.ndim == 1
             and inp.is_contiguous()
             and out.is_contiguous()
             and self.fabric.should_custom_ag(inp, 0)
@@ -59,7 +66,8 @@ class Step5DPFabricProxy:
             and not self.disabled
             and self._group_depth == 0
             and inp.dtype == torch.bfloat16
-            and tuple(inp.shape) in ((64, 4096), (256, 4096))
+            and inp.ndim == 2 and inp.shape[1] == 4096
+            and out.dtype == inp.dtype and tuple(out.shape) in ((16, 4096), (64, 4096))
             and inp.is_contiguous()
             and out.is_contiguous()
             and self.fabric.should_custom_rs(inp, 0)
@@ -96,12 +104,12 @@ def maybe_install(communicator, cpu_group, device, unique_name, *, vllm_config=N
         os.environ.get("HCU_STEP5_DP_FABRIC", "0") == "1"
     ):
         return
-    if unique_name.split(":")[0] != "dp" or communicator.world_size != 4:
+    # AITER AG/RS supports fewer group sizes than its all-reduce backend.
+    if unique_name.split(":")[0] != "dp" or communicator.world_size not in (2, 4, 8):
         return
     config = vllm_config
     if (config is None or not is_step5_config(config)
-            or config.parallel_config.tensor_parallel_size != 4
-            or config.parallel_config.data_parallel_size != 4):
+            or config.parallel_config.data_parallel_size != communicator.world_size):
         return
     architecture = torch.cuda.get_device_properties(device).gcnArchName.split(":", 1)[0]
     if architecture != "gfx938":

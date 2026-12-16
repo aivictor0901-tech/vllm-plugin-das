@@ -96,11 +96,18 @@ def _maybe_init_dp_ipc_all_gather(communicator, unique_name: str) -> None:
     takes ~15 us.  Used by ``hcu_all_gatherv`` when the gather fits.
     """
     communicator._hcu_ipc_ag = None
-    if not henvs.optional_custom_op_enabled(
-        os.environ.get("VLLM_HCU_DP_CUSTOM_AG", "0") == "1"
-    ):
-        return
     if unique_name.split(":")[0] != "dp" or not 2 <= communicator.world_size <= 8:
+        return
+    ipc = os.getenv("VLLM_HCU_DP_CUSTOM_AG")
+    if ipc is None and os.getenv("HCU_STEP5_DP_FABRIC") == "0":
+        from vllm.config import get_current_vllm_config_or_none
+
+        # Only the Step5 prefill launcher opts into IPC by default.
+        if (os.getenv("VLLM_HCU_STEP5_W4A8_PROFILE") == "prefill"
+                and is_step5_config(get_current_vllm_config_or_none())
+                and os.getenv("VLLM_HCU_DP_PACKED_AG") != "1"):
+            ipc = "1"
+    if not henvs.optional_custom_op_enabled(ipc == "1"):
         return
     from vllm.distributed.parallel_state import in_the_same_node_as
 
@@ -212,10 +219,11 @@ def apply_to_module(module: ModuleType) -> bool:
             _maybe_init_dp_ipc_all_gather(self, unique_name)
             vllm_config = get_current_vllm_config_or_none()
             step5_owner = vllm_config is not None and is_step5_config(vllm_config)
+            fabric = os.getenv("HCU_STEP5_DP_FABRIC", "0")
             self._hcu_dp_packed_ag = (
                 step5_owner
                 and henvs.optional_custom_op_enabled(
-                    os.environ.get("VLLM_HCU_DP_PACKED_AG", "0") == "1"
+                    os.getenv("VLLM_HCU_DP_PACKED_AG", fabric) == "1"
                 )
                 and unique_name.split(":")[0] == "dp"
                 and 2 <= self.world_size <= 16
