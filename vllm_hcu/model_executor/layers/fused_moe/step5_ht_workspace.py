@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Bound Step5 EP8 scratch without splitting dispatch or combine."""
+import os
+
 import torch
 from vllm.logger import init_logger
 
@@ -12,6 +14,22 @@ def token_limit(cap: int) -> int:
     if cap < 44 * 256 + 256 or cap % 256:
         raise ValueError("HCU_STEP5_EP8_WORKSPACE_ROWS must be a multiple of 256 >= 11520")
     return (cap - 44 * 256) // 8
+
+
+def ep8_workspace_rows(max_tokens: int) -> int:
+    override = os.getenv("HCU_STEP5_EP8_WORKSPACE_ROWS")
+    if override:
+        cap = int(override)
+        if cap:
+            token_limit(cap)  # Validate before the first dispatch.
+        return cap
+    if (os.getenv("VLLM_HCU_STEP5_W4A8_PROFILE") != "prefill"
+            or os.getenv("HCU_STEP5_BOUNDED_EP_WORKSPACE") != "1"):
+        return 0
+    # Top8 with 50% headroom for skew in the larger DBO microbatch.
+    # Reserve at least one tile beyond expert padding and at most 2.25 GiB.
+    rows = ((max_tokens + 1) // 2) * 8 * 3 // 2
+    return min(196608, max(45 * 256, ((rows + 255) // 256) * 256))
 
 
 def run_bounded_ht(experts, manager, x, scales, w1, w2, weights, ids, activation,

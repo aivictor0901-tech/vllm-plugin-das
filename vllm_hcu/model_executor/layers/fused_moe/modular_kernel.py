@@ -1470,7 +1470,7 @@ class FusedMoEKernelModularImpl:
                 return run_bounded_ht(
                     self.fused_experts, current_workspace_manager(), a1q, a1q_scale,
                     w1, w2, topk_weights, topk_ids, activation, expert_map,
-                    expert_tokens_meta, int(os.environ["HCU_STEP5_EP8_WORKSPACE_ROWS"]),
+                    expert_tokens_meta, expert_tokens_meta._step5_workspace_cap,
                 )
 
         M_chunk = M_full

@@ -16,8 +16,7 @@ from .step5_ht_layout import ep8_layout
 
 @triton.jit
 def _positions(Mask, Position, Blocks, N):
-    # Keep the scan inside one workgroup. A separate scan of at most
-    # 128 block totals is fused with the receive prefix calculation.
+    # The second pass scans the block totals in _prefix.
     b = tl.program_id(0)
     row = b * 128 + tl.arange(0, 128)
     dst = tl.arange(0, 8)
@@ -28,7 +27,7 @@ def _positions(Mask, Position, Blocks, N):
 
 
 @triton.jit
-def _prefix(Counts, Ends, Starts, Sizes, Rank, Blocks, NBlocks):
+def _prefix(Counts, Ends, Starts, Sizes, Rank, Blocks, NBlocks, SCANS: tl.constexpr):
     src = tl.arange(0, 8)
     dst = tl.arange(0, 8)
     off = src[:, None] * 8 + dst[None, :]
@@ -36,11 +35,15 @@ def _prefix(Counts, Ends, Starts, Sizes, Rank, Blocks, NBlocks):
     ends = tl.cumsum(counts, 0)
     tl.store(Ends + off, ends)
     start = tl.sum(tl.where(src[:, None] < Rank, counts, 0), 0)
-    block = tl.arange(0, 128)
-    offsets = block[:, None] * 8 + dst[None, :]
-    hist = tl.load(Blocks + offsets, mask=block[:, None] < NBlocks, other=0)
-    base = start[None, :] + tl.cumsum(hist, 0) - hist
-    tl.store(Starts + offsets, base, mask=block[:, None] < NBlocks)
+    # Carry the per-destination prefix across tiles. The common single-tile
+    # case compiles to the original scan. Short batches mask unused blocks.
+    for tile in tl.static_range(SCANS):
+        block = tile * 128 + tl.arange(0, 128)
+        offsets = block[:, None] * 8 + dst[None, :]
+        hist = tl.load(Blocks + offsets, mask=block[:, None] < NBlocks, other=0)
+        base = start[None, :] + tl.cumsum(hist, 0) - hist
+        tl.store(Starts + offsets, base, mask=block[:, None] < NBlocks)
+        start += tl.sum(hist, 0)
     tl.store(Sizes + 44, tl.sum(tl.where(dst == Rank, tl.sum(counts, 0), 0)))
     e = tl.arange(0, 64)
     expert = tl.load(Counts + src[:, None] * 360 + 8 + Rank * 44 + e[None, :],
@@ -59,11 +62,11 @@ def _send(X, Scale, Ids, Weights, Mask, Position, Starts, Ptrs, Slot,
     dst = p % 8
     tok = p // 8
     row = tl.load(Starts + (tok // 128) * 8 + dst) + tl.load(Position + p) - 1
-    addr = tl.load(Ptrs + dst) + Slot * ROWS * STRIDE
+    addr = tl.load(Ptrs + dst) + tl.cast(Slot, tl.int64) * ROWS * STRIDE
     data = tl.multiple_of(addr.to(tl.pointer_type(tl.uint8)), 16)
     cols = tl.arange(0, 4096)
-    value = tl.load(X + tok * 4096 + cols)
-    tl.store(data + row * 4096 + cols, value)
+    value = tl.load(X + tok.to(tl.int64) * 4096 + cols)
+    tl.store(data + row.to(tl.int64) * 4096 + cols, value)
     # Keep activation, scales, indices and routing data in separate dense
     # planes, so the receiver hands these views directly to the HT experts.
     meta = addr + ROWS * 4096
@@ -82,29 +85,30 @@ def _send(X, Scale, Ids, Weights, Mask, Position, Starts, Ptrs, Slot,
 
 
 class QDispatch:
-    CAP = 16384
-    ROWS = 8 * CAP
     STRIDE = 4096 + 4 + 4 + 8 * 8 + 8 * 4
 
-    def __init__(self, ep, device):
+    def __init__(self, ep, device, capacity):
+        self.capacity = capacity
+        self.rows = 8 * capacity
+        self.scans = triton.cdiv(triton.cdiv(capacity, 128), 128)
         self.rank = ep.rank_in_group
         self.device = device
         self.control = IpcAllGather(ep.cpu_group, device, 360 * 4)
-        self.ipc = IpcAllGather(ep.cpu_group, device, self.CAP * self.STRIDE)
+        self.ipc = IpcAllGather(ep.cpu_group, device, capacity * self.STRIDE)
         if self.rank != self.ipc.rank or self.ipc.world_size != 8:
             raise RuntimeError("IPC requires the EP8 rank order")
         self.empty = torch.empty(0, dtype=torch.int32, device=device)
         self.routing = torch.cuda.Stream(device=device)
         # The non-owning tensor is valid only until collective close(). The
         # exported IPC allocation, never the caching allocator, owns storage.
-        size = 2 * self.ROWS * self.STRIDE
+        size = 2 * self.rows * self.STRIDE
         storage = torch._C._construct_storage_from_data_pointer(
             self.ipc._data_ptrs[self.rank], device, size)
         arena = torch.empty(0, device=device, dtype=torch.uint8).set_(
             storage, 0, (size,), (1,))
         self.views = []
         for slot in arena.view(2, -1):
-            planes = slot.split([self.ROWS * w for w in (4096, 4, 4, 64, 32)])
+            planes = slot.split([self.rows * w for w in (4096, 4, 4, 64, 32)])
             self.views.append((
                 planes[0].view(-1, 4096), planes[1].view(torch.float32).view(-1, 1),
                 planes[2].view(torch.int32), planes[3].view(torch.int64).view(-1, 8),
@@ -114,9 +118,9 @@ class QDispatch:
     def prepare(self, ids, slot):
         """Produce the local layout before handoff and overlap peer counts."""
         if (slot not in (0, 1) or ids.ndim != 2 or ids.shape[1] != 8
-                or ids.shape[0] > self.CAP or ids.device != self.device
+                or ids.shape[0] > self.capacity or ids.device != self.device
                 or ids.dtype not in (torch.int32, torch.int64) or not ids.is_contiguous()):
-            raise ValueError("Expected contiguous [0..16384,8] physical EP8 IDs")
+            raise ValueError(f"Expected contiguous [0..{self.capacity},8] physical EP8 IDs")
         if ids.shape[0]:
             ranks, _, experts, mask, _ = ep8_layout(ids)
         else:
@@ -137,7 +141,8 @@ class QDispatch:
             ends = counts.new_empty((8, 8))
             starts = torch.empty_like(blocks)
             sizes = counts.new_empty(45)
-            _prefix[(1,)](peers, ends, starts, sizes, self.rank, blocks, nblocks, num_warps=4)
+            _prefix[(1,)](peers, ends, starts, sizes, self.rank, blocks, nblocks,
+                          self.scans, num_warps=4)
             self.sizes[slot].copy_(sizes, non_blocking=True)
             ready = self.routing.record_event()
         return mask, position, ends, starts, ready
@@ -167,7 +172,7 @@ class QDispatch:
             t.record_stream(stream)
         if n:
             _send[(n * 8,)](x.view(torch.uint8), scale, ids, weights, mask, position,
-                            starts, self.ipc._bufs, slot, self.ROWS, self.STRIDE,
+                            starts, self.ipc._bufs, slot, self.rows, self.STRIDE,
                             num_warps=8)
         # Empty sources participate too. Only the system-scope flags are used.
         self.ipc.gather([self.empty], [0] * 8)
@@ -179,7 +184,7 @@ class QDispatch:
         ready.synchronize()
         counts = self.sizes[slot].tolist()
         rows = counts.pop()
-        if not 0 <= rows <= self.ROWS:
+        if not 0 <= rows <= self.rows:
             raise RuntimeError("Invalid IPC receive count")
         data, factors, source, local, w = self.views[slot]
         handle = (ends, None, None, source[:rows], mask, None)

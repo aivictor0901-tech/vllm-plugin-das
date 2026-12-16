@@ -23,12 +23,13 @@ def _push(X, Prefix, Ids, Ptr, Rank, N, Slot, CAP: tl.constexpr, G: tl.constexpr
     dst = tl.sum((row >= ends).to(tl.int32), 0)
     token = tl.load(Ids + row)
     peer = tl.load(Ptr + dst)
-    base = peer + ((Slot * 8 + Rank) * CAP + token) * (4096 + 4096 // G * 4)
+    offset = (Slot * 8 + Rank) * CAP + token
+    base = peer + offset.to(tl.int64) * (4096 + 4096 // G * 4)
     qptr = tl.multiple_of(base.to(tl.pointer_type(tl.int8)), 16)
     sptr = (base + 4096).to(tl.pointer_type(tl.float32))
     col = tl.arange(0, 4096)
     if Inverse is None:
-        x = tl.load(X + row * 4096 + col).to(tl.float32)
+        x = tl.load(X + row.to(tl.int64) * 4096 + col).to(tl.float32)
     else:
         # Same Top8 order and BF16 rounding as W4A8 _weighted_output.
         # Invalid slots are never read, including their routing weights.
@@ -57,13 +58,14 @@ def _pull(Out, Mask, Ptr, Rank, Slot, CAP: tl.constexpr, G: tl.constexpr, B: tl.
     acc = tl.full((B,), 0., tl.float32)
     for r in tl.static_range(8):
         active = tl.load(Mask + row * 8 + r)
-        base = local + ((Slot * 8 + r) * CAP + row) * (4096 + 4096 // G * 4)
+        offset = (Slot * 8 + r) * CAP + row
+        base = local + offset.to(tl.int64) * (4096 + 4096 // G * 4)
         qp = tl.multiple_of(base.to(tl.pointer_type(tl.int8)), 16)
         sp = (base + 4096).to(tl.pointer_type(tl.float32))
         q = tl.load(qp + cols, mask=active, other=0).to(tl.float32)
         s = tl.load(sp + cols // G, mask=active, other=0.)
         acc += q * s
-    tl.store(Out + row * 4096 + cols, acc)
+    tl.store(Out + row.to(tl.int64) * 4096 + cols, acc)
 
 
 @triton.jit
@@ -82,22 +84,22 @@ def add_experts(shared, routed):
 
 
 class QCombine:
-    """One per EP group. Each of two slots holds 8 x 16384 x 4224 bytes."""
+    """Two slots, each holding one microbatch per source rank."""
 
-    CAP = 16384
     GROUP = 128
 
-    def __init__(self, ep, device):
+    def __init__(self, ep, device, capacity):
+        self.capacity = capacity
         self.rank = ep.rank_in_group
         self.slot = 0
         self.empty = torch.empty(0, dtype=torch.int32, device=device)
-        self.ipc = IpcAllGather(ep.cpu_group, device, self.CAP * (4096 + 32 * 4))
+        self.ipc = IpcAllGather(ep.cpu_group, device, capacity * (4096 + 32 * 4))
 
     def run(self, x, handle, out=None, pending=None):
         prefix, _, _, ids, mask, _ = handle
         n = mask.shape[0]
         if not (
-            n <= self.CAP and mask.shape == (n, 8) and mask.dtype == torch.bool
+            n <= self.capacity and mask.shape == (n, 8) and mask.dtype == torch.bool
             and prefix.shape == (8, 8) and prefix.dtype == torch.int32
             and ids.ndim == 1 and ids.dtype == torch.int32
             and x.shape == (ids.numel(), 4096) and x.dtype == torch.bfloat16
@@ -120,7 +122,7 @@ class QCombine:
                 tensor.record_stream(torch.cuda.current_stream())
             _push[(triton.cdiv(ids.numel(), 8) * 8,)](
                 down, prefix, ids, *args, ids.numel(), self.slot,
-                self.CAP, self.GROUP, inverse, weights,
+                self.capacity, self.GROUP, inverse, weights,
                 num_warps=8, enable_fp_fusion=False,
             )
             if not getattr(self, "_fused_reported", False):
@@ -132,7 +134,7 @@ class QCombine:
         elif x.shape[0]:
             _push[(triton.cdiv(x.shape[0], 8) * 8,)](
                 x, prefix, ids, *args, x.shape[0], self.slot,
-                self.CAP, self.GROUP, num_warps=4,
+                self.capacity, self.GROUP, num_warps=4,
             )
         # Every rank, including an empty destination, orders its remote
         # writes before the readers. Alternating slots mean the next write
@@ -143,7 +145,7 @@ class QCombine:
         if n:
             block = 4096 if pending is not None else 1024
             _pull[(n * (4096 // block),)](
-                out, mask, *args, self.slot, self.CAP, self.GROUP, block, num_warps=4,
+                out, mask, *args, self.slot, self.capacity, self.GROUP, block, num_warps=4,
             )
         if not getattr(self, "_reported", False):
             from vllm.logger import init_logger

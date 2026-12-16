@@ -96,6 +96,12 @@ def _defer_ep8_sync(module, prepare):
     buffer._step5_ep8_pending = (event, prepare._step5_ep8_inputs.pop(uid))
 
 
+def ep8_queue_tokens(tokens: int, channels: int, minimum: int) -> int:
+    # Every channel must fit its entire share, including unsplit profiling.
+    tile = channels * 256
+    return max(minimum, ((tokens + tile - 1) // tile) * 256)
+
+
 def step5_ht_launch_config(prepare, original, *, combine=False):
     # Opt-in workaround for native EP8 HT backpressure plus CTA-barrier
     # deadlock. A queue must fit a whole channel to avoid its blocking wait;
@@ -108,17 +114,22 @@ def step5_ht_launch_config(prepare, original, *, combine=False):
             # Called after the DBO handoff, immediately before native combine.
             _wait_ep8_reuse(prepare.buffer)
         sms = prepare.buffer.num_sms
-        if getattr(prepare, "_step5_ep8_wide", False) and (sms, recv_tokens) == (60, 1280):
-            # 48 channels fit ceil(32768 / 48) = 683 tokens each. Keep the
-            # full-channel guarantee and the existing NVL size check below.
+        wide = getattr(prepare, "_step5_ep8_wide", False)
+        if wide and (sms, recv_tokens) == (60, 1280):
             sms, recv_tokens = 96, 768
-            if not getattr(prepare.buffer, "_step5_wide_logged", False):
-                from vllm.logger import init_logger
+        bound = getattr(prepare, "_hcu_step5_ep8_max_tokens", 0)
+        if wide:
+            bound = (bound + 1) // 2
+        channels = sms // 2
+        recv_tokens = ep8_queue_tokens(bound, channels, recv_tokens)
+        if wide and not getattr(prepare.buffer, "_step5_wide_logged", False):
+            from vllm.logger import init_logger
 
-                init_logger("vllm.hcu.step5_deepep").info_once(
-                    "Step5 EP8 HT DBO: 48 channels, 768 receive tokens", scope="all"
-                )
-                prepare.buffer._step5_wide_logged = True
+            init_logger("vllm.hcu.step5_deepep").info_once(
+                "Step5 EP8 HT DBO: %d channels, %d receive tokens", channels,
+                recv_tokens, scope="all"
+            )
+            prepare.buffer._step5_wide_logged = True
         config = type(original)(sms, 4 if combine else 6, recv_tokens, 6, 128)
         required = config.get_nvl_buffer_size_hint(4096 * 2, 8)
         if required > prepare.buffer.num_nvl_bytes:
@@ -162,9 +173,10 @@ def configure_step5_ht_kernel(kernel, moe_quant_config, moe_config):
         experts = getattr(wrapper, "experts", wrapper)
         owner = getattr(experts, "_hcu_step5_owner", False) is True or is_step5_owner(moe_config)
         config = get_current_vllm_config_or_none()
+        dbo_min = os.environ.get("HCU_DBO_MIN_TOKENS", "0")
         configured_dbo = (
             config is not None and config.parallel_config.enable_dbo
-        ) or int(os.environ.get("HCU_DBO_MIN_TOKENS", "0")) > 0
+        ) or dbo_min == "auto" or int(dbo_min) > 0
         # Ownership/configuration are construction-time facts. Runtime
         # custom-op threads need not retain the initialization context.
         prepare._hcu_step5_profile_dbo_output_requested = bool(owner and configured_dbo)
@@ -619,7 +631,7 @@ def ht_do_dispatch(
     layout = None
     if (
         pipeline and num_experts == 352 and rank_topk_ids.ndim == 2
-        and rank_topk_ids.shape[1] == 8 and 4096 <= rank_topk_ids.shape[0] <= 16384
+        and rank_topk_ids.shape[1] == 8 and rank_topk_ids.shape[0] >= 4096
         and rank_topk_ids.dtype in (module.torch.int64, module.torch.int32)
         and rank_topk_ids.is_contiguous() and rank_topk_ids.is_cuda
     ):
@@ -821,8 +833,9 @@ def ht_receiver(
     # Counts were produced by this dispatch, after physical expert routing.
     # Consumers must still explicitly opt in before using them to shrink work.
     expert_tokens_meta._hcu_deepep_ht_local_counts = True
-    if (self.num_dispatchers_ == 8 and len(expert_num_tokens_per_expert_list) == 44
-            and os.getenv("HCU_STEP5_EP8_WORKSPACE_ROWS", "0") != "0"):
+    cap = getattr(self, "_step5_workspace_cap", 0)
+    if cap and len(expert_num_tokens_per_expert_list) == 44:
+        expert_tokens_meta._step5_workspace_cap = cap
         # Use the same per-expert alignment as compute_aligned_M. These
         # physical counts are already on the host, including IPC dispatch.
         expert_tokens_meta._step5_ht_rows = max(256, sum(

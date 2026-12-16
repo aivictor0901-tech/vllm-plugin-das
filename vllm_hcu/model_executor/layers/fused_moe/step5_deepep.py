@@ -284,7 +284,9 @@ def auto_experts_class(int4):
 
 def prepare_step5_deepep(method, layer, int4):
     """Build the normal modular kernel, sharing the HT/LL communication handle."""
-    from vllm.model_executor.layers.fused_moe.all2all_utils import maybe_make_prepare_finalize
+    from vllm.model_executor.layers.fused_moe.all2all_utils import (
+        get_ep_all2all_manager, maybe_make_prepare_finalize,
+    )
     from vllm_hcu.model_executor.layers.fused_moe.prepare_finalize.deepep_auto import DeepEPAutoPrepareAndFinalize
     if not uses_step5_deepep(method.moe):
         raise ValueError("Step5 DeepEP adapter requires a DeepEP backend")
@@ -297,6 +299,22 @@ def prepare_step5_deepep(method, layer, int4):
     quant = method.get_fused_moe_quant_config(layer)
     backend = method.moe.moe_parallel_config.all2all_backend
     prepare_moe = method.moe
+    ep8_ht = (
+        backend == "deepep_high_throughput" and method.moe.ep_size == 8
+        and method.moe.moe_parallel_config.use_all2all_kernels
+    )
+    recv = os.getenv("HCU_STEP5_EP8_HT_RECV_TOKENS", "0")
+    ep8_prefill = (ep8_ht and os.getenv("VLLM_HCU_STEP5_W4A8_PROFILE") == "prefill"
+                   and recv in ("512", "1280", "2048"))
+    if ep8_prefill and not os.getenv("VLLM_DEEPEP_BUFFER_SIZE_MB"):
+        from .deepep_runtime import ep8_queue_tokens
+
+        # Size the shared HT handle before creation. Unsplit profiling uses
+        # 30 channels, with 80 KiB per EP8 queue slot including metadata.
+        manager = get_ep_all2all_manager()
+        channels = 30
+        depth = ep8_queue_tokens(method.moe.max_num_tokens, channels, int(recv))
+        manager._step5_ep8_nvl_bytes = max(3 * 1024**3, channels * depth * 80 * 1024)
     if backend == "deepep_low_latency" and method.moe.is_sequence_parallel:
         from dataclasses import replace
         # Each TP rank dispatches only its token shard. Keep the scheduler
@@ -324,16 +342,14 @@ def prepare_step5_deepep(method, layer, int4):
         fixed = prepare._fixed_use_low_latency
     if not local:
         ht, ll = prepare.ht_prepare_finalize, prepare.ll_prepare_finalize
+        if ep8_ht and fixed is False:
+            from .step5_ht_workspace import ep8_workspace_rows
+            ht._step5_workspace_cap = ep8_workspace_rows(method.moe.max_num_tokens)
         # The HT queue protocol is shared by INT4 and FP8 expert layers.
         # Restricting this to INT4 leaves the later FP8 layers on 256 slots.
-        if (
-            fixed is False and ht.num_dispatchers() == 8
-            and os.environ.get("VLLM_HCU_STEP5_W4A8_PROFILE") == "prefill"
-            and os.environ.get("HCU_STEP5_EP8_HT_RECV_TOKENS", "0") in ("512", "1280", "2048")
-        ):
-            ht._hcu_step5_ep8_prefill_recv_tokens = int(
-                os.environ["HCU_STEP5_EP8_HT_RECV_TOKENS"]
-            )
+        if ep8_prefill and fixed is False:
+            ht._hcu_step5_ep8_prefill_recv_tokens = int(recv)
+            ht._hcu_step5_ep8_max_tokens = method.moe.max_num_tokens
             logger.info_once(
                 "Step5 EP8 prefill uses a %d-token DeepEP NVL receive queue (%s experts)",
                 ht._hcu_step5_ep8_prefill_recv_tokens,
@@ -366,8 +382,6 @@ def prepare_step5_deepep(method, layer, int4):
     # A single HT scatter cache is reused across layers; last_use fences its
     # lifetime. DBO buffer pairs are deliberately outside this adapter.
     if not local and fixed is not True and int4 and os.environ.get("HCU_STEP5_DEEPEP_FUSED_SCATTER", "0") == "1":
-        manager = None
-        from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
         manager = get_ep_all2all_manager()
         if not hasattr(manager, "_hcu_step5_scatter_buffers"):
             manager._hcu_step5_scatter_buffers = {}

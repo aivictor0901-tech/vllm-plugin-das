@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 """Dual-batch overlap (DBO) for the DP/EP prefill node.
 
-HCU_DBO_MIN_TOKENS=N (0, the default, disables) splits a step into two
+HCU_DBO_MIN_TOKENS=N (0 disables, auto uses half the scheduler budget
+rounded up) splits a step into two
 microbatches when every DP rank has at least N tokens, so one microbatch's MoE
 dispatch broadcast / combine reduce (modular_kernel._dp_pipe_apply) overlaps
 the other microbatch's compute.
@@ -53,9 +54,11 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
+# None defers resolution until the worker has its own scheduler configuration.
 DBO_MIN_TOKENS = (
-    int(os.environ.get("HCU_DBO_MIN_TOKENS", "0"))
-    if henvs.optional_custom_op_enabled() else 0
+    0 if not henvs.optional_custom_op_enabled() else
+    None if os.getenv("HCU_DBO_MIN_TOKENS") == "auto" else
+    int(os.getenv("HCU_DBO_MIN_TOKENS", "0"))
 )
 # Minimum real tokens every rank must have in the second (padded) half.
 # This count alone does not exclude decode-only halves in mixed batches;
@@ -66,16 +69,22 @@ _DBO_BATCH = contextvars.ContextVar("hcu_step5_dbo_batch", default=None)
 
 def enable_in_worker(vllm_config) -> bool:
     if not is_step5_config(vllm_config) or not henvs.optional_custom_op_enabled(
-        DBO_MIN_TOKENS > 0
+        DBO_MIN_TOKENS != 0
     ):
         return False
     pc = vllm_config.parallel_config
-    if DBO_MIN_TOKENS <= 0 or pc.data_parallel_size <= 1 or pc.enable_dbo:
+    if pc.data_parallel_size <= 1 or pc.enable_dbo:
+        return False
+    threshold = DBO_MIN_TOKENS
+    if threshold is None:
+        threshold = (vllm_config.scheduler_config.max_num_batched_tokens + 1) // 2
+    if threshold <= 0:
         return False
     _patch_compute_hash()
     _patch_revalidation()
     pc.enable_dbo = True
     pc._hcu_step5_dbo = True
+    pc._hcu_step5_dbo_min_tokens = threshold
     _patch_dp_threshold()
     _patch_slicing()
     # No CU partitioning: the NCCL kernels already take few CUs
@@ -95,7 +104,7 @@ def enable_in_worker(vllm_config) -> bool:
     logger.warning(
         "HCU DBO on: steps with >= %d tokens on every DP rank run as two "
         "microbatches",
-        DBO_MIN_TOKENS,
+        threshold,
     )
     return True
 
@@ -227,7 +236,7 @@ def _patch_dp_threshold() -> None:
     def check_ubatch_thresholds(config, num_tokens, uniform_decode):
         if not getattr(config, "_hcu_step5_dbo", False):
             return original_threshold(config, num_tokens, uniform_decode)
-        if num_tokens < DBO_MIN_TOKENS:
+        if num_tokens < getattr(config, "_hcu_step5_dbo_min_tokens", DBO_MIN_TOKENS):
             return False
         # The caller passes the smallest rank's count; the split point is half
         # the largest, which only the caller's all-reduced tensor knows.
@@ -424,7 +433,7 @@ def install_runner(runner) -> None:
     """Per-runner hooks, once the ubatch runner and the model exist."""
     config = getattr(runner, "vllm_config", None)
     pc = getattr(config, "parallel_config", None)
-    if (DBO_MIN_TOKENS <= 0
+    if ((DBO_MIN_TOKENS is not None and DBO_MIN_TOKENS <= 0)
             or not is_step5_config(config)
             or not getattr(pc, "enable_dbo", False)
             or getattr(pc, "_hcu_step5_dbo", False) is not True
@@ -474,11 +483,15 @@ def install_runner(runner) -> None:
         and config.model_config.get_hidden_size() == 4096
         and pc.data_parallel_size == pc.data_parallel_size_local == 8
         and getattr(ur, "num_ubatches", None) == 2
-        and config.scheduler_config.max_num_batched_tokens == 32768
         and os.environ.get("HCU_STEP5_EP8_HT_RECV_TOKENS") == "1280"
         and os.environ.get("HCU_STEP5_EP8_HT_48CH") == "1"
         and os.environ.get("HCU_STEP5_EP8_DEFER_SYNC") == "1"
     )
+    if quant_combine:
+        # All EP ranks must use the same stride, including uneven DP loads.
+        # vLLM puts the remainder into the second of the two microbatches.
+        chunk = config.scheduler_config.max_num_batched_tokens
+        capacity = (chunk + 1) // 2
 
     def run(model, model_inputs, ubatch_state):
         # run() hands vLLM's thread-local current_stream() to the microbatch
@@ -500,19 +513,23 @@ def install_runner(runner) -> None:
                     and getattr(comm, "_step5_qcombine", None) is None):
                 from vllm_hcu.model_executor.layers.fused_moe.step5_qcombine import QCombine
 
-                comm._step5_qcombine = QCombine(ep, real.device)
-                logger.info("Step5 EP8 HT DBO: INT8 combine, 128 channels per scale")
+                comm._step5_qcombine = QCombine(ep, real.device, capacity)
+                logger.info("Step5 EP8 HT DBO: INT8 combine, 128 channels per scale, "
+                            "chunk=%d, microbatch capacity=%d", chunk, capacity)
                 if os.environ.get("HCU_STEP5_EP8_IPC_DISPATCH") == "1":
                     from vllm_hcu.model_executor.layers.fused_moe.step5_qdispatch import QDispatch
 
-                    comm._step5_qdispatch = QDispatch(ep, real.device)
+                    comm._step5_qdispatch = QDispatch(ep, real.device, capacity)
                     if os.environ.get("HCU_STEP5_EP8_DBO_SCRATCH") == "1":
                         sender = comm._step5_qdispatch
                         # Each lane owns its BF16 output until combine consumes it.
                         # Reuse the same storage for unweighted GEMM rows when
                         # possible. Skewed layers can use the regular reduction.
                         sender.fuse_push = os.getenv("HCU_STEP5_EP8_FUSED_PUSH") == "1"
-                        rows = sender.ROWS + (65536 if sender.fuse_push else 0)
+                        rows = sender.rows
+                        if sender.fuse_push:
+                            # Leave 50% headroom for expert skew and align GEMM rows.
+                            rows = ((rows * 3 // 2 + 255) // 256) * 256
                         sender.outputs = torch.empty(
                             (2, rows, 4096), device=real.device, dtype=torch.bfloat16)
                         logger.info("Step5 DBO: private IPC output slots ready")
