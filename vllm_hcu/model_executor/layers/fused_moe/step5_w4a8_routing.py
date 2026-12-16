@@ -1,5 +1,7 @@
 """Grouped W4 permutation: block histograms, stable offsets, token gather."""
 
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -75,15 +77,23 @@ def _assign_positions(
     E: tl.constexpr,
     G: tl.constexpr,
     B: tl.constexpr,
+    partial=None,
 ):
     group = tl.program_id(0)
     expert = tl.program_id(1)
+    if partial is not None:
+        # The histogram already counted this group's routes for this expert.
+        count = tl.load(partial + group * E + expert)
+        if count == 0:
+            return
     r = group * B + tl.arange(0, B)
     inside = r < R
     gid = tl.load(ids + r, mask=inside, other=-1)
     local = tl.load(mapping + gid, mask=inside & (gid >= 0) & (gid < G), other=-1)
     mine = inside & (local == expert)
-    if tl.sum(mine.to(tl.int32), 0) > 0:
+    if partial is None:
+        count = tl.sum(mine.to(tl.int32), 0)
+    if count > 0:
         start = tl.load(prefix + group * E + expert)
         pos = start + tl.cumsum(mine.to(tl.int32), axis=0) - 1
         tl.store(inverse + r, pos, mask=mine)
@@ -120,6 +130,7 @@ def permute64(a, scale, ids, mapping, experts, out, alignment=64):
     assert scale.is_contiguous() and scale.shape[1] == 1 and a.dtype == torch.int8
     routes = ids.numel()
     groups = triton.cdiv(routes, 1024)
+    skip_empty_blocks = os.getenv("HCU_STEP5_AGRS_SKIP_EMPTY_BLOCKS", "0") == "1"
     bound = padded_route_rows(ids.shape[0], ids.shape[1], experts, alignment)
     assert out.shape == (bound, a.shape[1])
     partial = torch.empty((groups, experts), device=a.device, dtype=torch.int32)
@@ -163,6 +174,7 @@ def permute64(a, scale, ids, mapping, experts, out, alignment=64):
         experts,
         mapping.numel(),
         1024,
+        partial=partial if skip_empty_blocks else None,
         num_warps=4,
     )
     _gather_tokens[(ids.shape[0],)](

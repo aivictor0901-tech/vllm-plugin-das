@@ -2182,6 +2182,66 @@ def prefill_pack_mode(width: int) -> int:
     return int(mode == "1" and 1024 < width <= 8192)
 
 
+@triton.jit
+def _pack_visible_prefill_regions(
+    positions, requests, block_table, packed, counts, logical_ids,
+    output_group_stride,
+    POSITION_STRIDE: tl.constexpr, REQUEST_STRIDE: tl.constexpr,
+    TABLE_ROW_STRIDE: tl.constexpr, TABLE_COL_STRIDE: tl.constexpr,
+    PACKED_STRIDE: tl.constexpr, COUNT_STRIDE: tl.constexpr,
+    LOGICAL_STRIDE: tl.constexpr, TOPK: tl.constexpr,
+    REGIONS_PER_PAGE: tl.constexpr, REGION_SIZE: tl.constexpr,
+    WRITE_LOGICAL: tl.constexpr, BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    dst = row + tl.program_id(1) * output_group_stride
+    position = tl.load(positions + row * POSITION_STRIDE)
+    request = tl.load(requests + row * REQUEST_STRIDE)
+    current = tl.maximum(position // REGION_SIZE, 0)
+    slot = tl.arange(0, BLOCK)
+    visible = slot <= current
+    page = tl.load(
+        block_table + request * TABLE_ROW_STRIDE
+        + (slot // REGIONS_PER_PAGE) * TABLE_COL_STRIDE,
+        mask=visible, other=-1,
+    )
+    physical = page * REGIONS_PER_PAGE + slot % REGIONS_PER_PAGE
+    valid_tokens = tl.where(slot < current, REGION_SIZE, position % REGION_SIZE + 1)
+    word = physical | (valid_tokens << PREFILL_REGION_VALID_SHIFT)
+    tl.store(packed + dst * PACKED_STRIDE + slot,
+             tl.where(visible & (page >= 0), word, -1), mask=slot <= TOPK)
+    tl.store(counts + dst * COUNT_STRIDE, current + 1)
+    if WRITE_LOGICAL:
+        logical_live = (slot < current) | ((slot == current) & (page >= 0))
+        tl.store(logical_ids + dst * LOGICAL_STRIDE + slot,
+                 tl.where(logical_live, slot, -1), mask=slot <= TOPK)
+
+
+def prefill_pack_all_visible(
+    positions: torch.Tensor,
+    requests: torch.Tensor,
+    block_table: torch.Tensor,
+    packed: torch.Tensor,
+    counts: torch.Tensor,
+    logical_ids: torch.Tensor | None,
+    *,
+    groups: int,
+    output_group_stride: int,
+    topk: int,
+    regions_per_page: int,
+) -> None:
+    """Pack prefill rows whose complete causal history fits within topk."""
+    _pack_visible_prefill_regions[(positions.numel(), groups)](
+        positions, requests, block_table, packed, counts, logical_ids,
+        output_group_stride, positions.stride(0), requests.stride(0),
+        shared_table_stride(block_table), block_table.stride(1),
+        packed.stride(0), counts.stride(0),
+        logical_ids.stride(0) if logical_ids is not None else 0,
+        topk, regions_per_page, REGION_BLOCK_SIZE, logical_ids is not None,
+        triton.next_power_of_2(topk + 1), num_warps=4,
+    )
+
+
 def prefill_sparse_meta(
     logits: torch.Tensor,
     q_positions: torch.Tensor,

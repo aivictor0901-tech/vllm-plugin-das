@@ -9,7 +9,9 @@ import os
 
 import torch
 from vllm.config import CUDAGraphMode, get_current_vllm_config
+from vllm.forward_context import is_forward_context_available
 from vllm.model_executor.layers.attention.attention import get_attention_context
+from vllm.model_executor.layers.attention.kv_transfer_utils import maybe_transfer_kv_layer
 from vllm.utils.torch_utils import (
     LayerNameType,
     _encode_layer_name,
@@ -18,6 +20,7 @@ from vllm.utils.torch_utils import (
 )
 from vllm_hcu.platforms import envs as henvs
 from vllm_hcu.ops.step5.attention_int8 import (
+    ATTN_INT8_MAX_M,
     _gate_quant_int8_kernel,
     usable_gate_quant_int8,
 )
@@ -58,11 +61,20 @@ def require_graph_boundary() -> None:
 
 
 def can_use(module, q, gate) -> bool:
-    # The existing fast gate only runs on the compiled path: eager sigmoid
-    # has a different BF16 rounding boundary and must retain its old behavior.
+    if not (
+        module.dsa_gate_quant_no_copy and gate is not None
+        and usable_gate_quant_int8(q, gate)
+    ):
+        return False
+    if torch.compiler.is_compiling():
+        return True
+    if not is_forward_context_available():
+        return False
+    # The model also calls gate_quant_int8 in eager for these supported shapes.
+    metadata, layer, _, _ = get_attention_context(module.attn.layer_name)
     return (
-        module.dsa_gate_quant_no_copy and torch.compiler.is_compiling()
-        and gate is not None and usable_gate_quant_int8(q, gate)
+        layer.impl.supports_gate_quant_prefill_no_copy(metadata)
+        and metadata.num_actual_tokens == q.shape[0]
     )
 
 
@@ -76,10 +88,11 @@ def write_quantized_rows(attention_output, gate, xq, xs, valid: int) -> None:
     _gate_quant_int8_kernel[(valid,)](
         flat, gate, xq, xs, gate.stride(0),
         NH=gate.shape[1], D=192, B=xq.shape[1] // 3,
-        num_warps=2, num_stages=1,
+        num_warps=4 if valid > ATTN_INT8_MAX_M else 2, num_stages=1,
     )
 
 
+@maybe_transfer_kv_layer
 def _op_impl(
     query: torch.Tensor, key: torch.Tensor, value: torch.Tensor,
     gate: torch.Tensor, xq: torch.Tensor, xs: torch.Tensor,
