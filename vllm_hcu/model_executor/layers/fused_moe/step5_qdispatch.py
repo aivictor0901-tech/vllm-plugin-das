@@ -6,6 +6,8 @@ rank. A destination receives compact source-major rows in its own IPC arena.
 Only the source prefixes, source token indices and mask are needed for the
 reverse direction. This handle must never be passed to DeepEP.combine.
 """
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -27,7 +29,8 @@ def _positions(Mask, Position, Blocks, N):
 
 
 @triton.jit
-def _prefix(Counts, Ends, Starts, Sizes, Rank, Blocks, NBlocks, SCANS: tl.constexpr):
+def _prefix(Counts, Ends, Starts, Sizes, Rank, Blocks, NBlocks, SCANS: tl.constexpr,
+            RAW_EXPERT_COUNTS: tl.constexpr):
     src = tl.arange(0, 8)
     dst = tl.arange(0, 8)
     off = src[:, None] * 8 + dst[None, :]
@@ -48,7 +51,10 @@ def _prefix(Counts, Ends, Starts, Sizes, Rank, Blocks, NBlocks, SCANS: tl.conste
     e = tl.arange(0, 64)
     expert = tl.load(Counts + src[:, None] * 360 + 8 + Rank * 44 + e[None, :],
                      mask=e[None, :] < 44, other=0)
-    tl.store(Sizes + e, ((tl.sum(expert, 0) + 255) // 256) * 256, mask=e < 44)
+    expert_counts = tl.sum(expert, 0)
+    if not RAW_EXPERT_COUNTS:
+        expert_counts = ((expert_counts + 255) // 256) * 256
+    tl.store(Sizes + e, expert_counts, mask=e < 44)
 
 
 @triton.jit
@@ -89,6 +95,7 @@ class QDispatch:
 
     def __init__(self, ep, device, capacity):
         self.capacity = capacity
+        self._raw_expert_counts = os.getenv("HCU_STEP5_EP8_HT_W4A8_ALIGN128") == "1"
         self.rows = 8 * capacity
         self.scans = triton.cdiv(triton.cdiv(capacity, 128), 128)
         self.rank = ep.rank_in_group
@@ -142,7 +149,7 @@ class QDispatch:
             starts = torch.empty_like(blocks)
             sizes = counts.new_empty(45)
             _prefix[(1,)](peers, ends, starts, sizes, self.rank, blocks, nblocks,
-                          self.scans, num_warps=4)
+                          self.scans, self._raw_expert_counts, num_warps=4)
             self.sizes[slot].copy_(sizes, non_blocking=True)
             ready = self.routing.record_event()
         return mask, position, ends, starts, ready
@@ -184,6 +191,9 @@ class QDispatch:
         ready.synchronize()
         counts = self.sizes[slot].tolist()
         rows = counts.pop()
+        # FP8 experts still consume the 256-row layout.
+        if self._raw_expert_counts and x.dtype != torch.int8:
+            counts = [((count + 255) // 256) * 256 for count in counts]
         if not 0 <= rows <= self.rows:
             raise RuntimeError("Invalid IPC receive count")
         data, factors, source, local, w = self.views[slot]

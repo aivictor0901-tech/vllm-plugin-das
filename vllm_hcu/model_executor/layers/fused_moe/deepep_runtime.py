@@ -862,6 +862,14 @@ def ht_receiver(
         # Bind them to the full converted tensor, never a slice or a remap.
         local_ids.record_stream(module.torch.cuda.current_stream())
         expert_tokens_meta._step5_local_routes = (expert_topk_ids, local_ids)
+        if (
+            os.getenv("HCU_STEP5_EP8_HT_W4A8_ALIGN128") == "1"
+            and expert_x.dtype == module.torch.int8
+            and len(expert_num_tokens_per_expert_list) == 44
+        ):
+            expert_tokens_meta._step5_ht_aligned128_rows = max(128, sum(
+                ((count + 127) // 128) * 128 for count in expert_num_tokens_per_expert_list
+            ))
     ubatch_id = module.dbo_current_ubatch_id()
     if getattr(self, "_hcu_step5_fused_scatter_enabled", False):
         counts = tuple(expert_num_tokens_per_expert_list)

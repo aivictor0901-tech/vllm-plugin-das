@@ -5,10 +5,10 @@ from vllm.triton_utils import tl, triton
 
 
 @triton.jit
-def _starts(Counts, Cursors, E: tl.constexpr):
+def _starts(Counts, Cursors, E: tl.constexpr, ALIGN: tl.constexpr):
     i = tl.arange(0, 64)
     n = tl.load(Counts + i, mask=i < E, other=0)
-    n = ((n + 255) // 256) * 256
+    n = ((n + ALIGN - 1) // ALIGN) * ALIGN
     tl.store(Cursors + i, tl.cumsum(n, 0) - n, mask=i < E)
 
 
@@ -38,7 +38,7 @@ def _scatter(X, Scale, Inverse, Out, OutScale, K: tl.constexpr):
             tl.store(OutScale + dest, factor)
 
 
-def permute(x, scale, ids, counts, out):
+def permute(x, scale, ids, counts, out, alignment=256):
     # Dispatch counts are per physical expert. Each valid slot gets one
     # destination. Only the transient within-expert order is unspecified.
     rows, k = out.shape
@@ -47,7 +47,7 @@ def permute(x, scale, ids, counts, out):
     inverse = torch.empty(ids.shape, **options)
     experts = torch.full((rows,), -1, **options)
     factors = torch.empty((rows, 1), dtype=scale.dtype, device=x.device)
-    _starts[(1,)](counts, cursors, counts.numel(), num_warps=1)
+    _starts[(1,)](counts, cursors, counts.numel(), alignment, num_warps=1)
     _routes[(triton.cdiv(ids.numel(), 256),)](
         ids, cursors, experts, inverse, ids.numel(), counts.numel(), 256,
         num_warps=4,
@@ -58,4 +58,4 @@ def permute(x, scale, ids, counts, out):
             x.view(torch.uint8), scale, inverse, out.view(torch.uint8),
             factors, k, num_warps=2,
         )
-    return out, factors, experts, inverse, 256
+    return out, factors, experts, inverse, alignment

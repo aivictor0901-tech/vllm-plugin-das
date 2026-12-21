@@ -516,6 +516,9 @@ def _flash_attn_prefill(
     softmax_scale: float | None,
     k_scale: float = 1.0,
     v_scale: float = 1.0,
+    page_table: torch.Tensor | None = None,
+    seq_lens: torch.Tensor | None = None,
+    page_bound: int = 0,
     **_ignored: Any,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Adapter matching ``sparse_attention_prefill``'s call in ``forward()``.
@@ -530,6 +533,15 @@ def _flash_attn_prefill(
     """
     prefill_bf16, prefill_fp8, _, _ = _flash_attn_dsa_ops()
     if key_cache.dtype == torch.float8_e4m3fn:
+        from vllm_hcu.ops.step5.prefill_flash_attn import try_dsa
+
+        direct = try_dsa(
+            query, key_cache, value_cache, packed_regions, region_counts,
+            num_kv_groups, region_size, softmax_scale, k_scale, v_scale,
+            page_table=page_table, seq_lens=seq_lens, page_bound=page_bound,
+        )
+        if direct is not None:
+            return direct
         return prefill_fp8(
             query,
             key_cache,
@@ -2262,6 +2274,17 @@ class Step4DSAImpl(AttentionImpl[Step4DSAMetadata]):
                 # logical_regions/q_positions/request_indices/block_q from
                 # prefill_kwargs are dropped by _flash_attn_prefill rather
                 # than forwarded (see its docstring).
+                from vllm_hcu.ops.step5.prefill_flash_attn import DSA_PAGED_MMAC_ENABLED
+
+                page_table = seq_lens = None
+                page_bound = 0
+                if DSA_PAGED_MMAC_ENABLED and k_flat.dtype == torch.float8_e4m3fn:
+                    last_prefill = nd + attn_metadata.num_prefills
+                    context_lens = attn_metadata.seq_lens_cpu[nd:last_prefill].tolist()
+                    page_counts = [(length + 63) // 64 for length in context_lens]
+                    page_bound = sum(page_counts)
+                    page_table = attn_metadata.block_table[nd:last_prefill, :max(page_counts)]
+                    seq_lens = attn_metadata.seq_lens[nd:last_prefill]
                 out_p, lse_p = _flash_attn_prefill(
                     query[ndt:num_tokens],
                     k_flat,
@@ -2273,6 +2296,9 @@ class Step4DSAImpl(AttentionImpl[Step4DSAMetadata]):
                     softmax_scale=self.scale,
                     k_scale=k_scale,
                     v_scale=v_scale,
+                    page_table=page_table,
+                    seq_lens=seq_lens,
+                    page_bound=page_bound,
                 )
             elif "prefill" in BOLTOPS_STAGES:
                 out_p, lse_p = _boltops_attention()[0](

@@ -250,9 +250,39 @@ def _make_experts_class(phase, backend="deepgemm"):
             )
             if use_small or use_large:
                 aligned = padded_route_rows(hidden_states.shape[0], topk, E, alignment)
-            gathered = _resize_cache(workspace13.view(dtype=torch.int8), (aligned, K))
             fused_scatter = getattr(expert_tokens_meta, "_hcu_step5_fused_scatter", None)
-            if fused_scatter is not None:
+            routes = getattr(expert_tokens_meta, "_step5_local_routes", None)
+            aligned128 = getattr(expert_tokens_meta, "_step5_ht_aligned128_rows", None)
+            input_scale = self._ensure_2d_scale(a1q_scale)
+            use_ht_128 = (
+                ht_wasp and fused_scatter is None and (E, N, K, topk) == (44, 3072, 4096, 8)
+                and aligned128 is not None and 0 < aligned128 <= aligned
+                and routes is not None and routes[0] is topk_ids
+                and routes[1].shape == topk_ids.shape == (hidden_states.shape[0], 8)
+                and routes[1].is_contiguous() and hidden_states.is_contiguous()
+                and hidden_states.dtype == torch.int8 and input_scale.dtype == torch.float32
+                and input_scale.shape == (hidden_states.shape[0], 1) and input_scale.is_contiguous()
+                and expert_tokens_meta.expert_num_tokens is not None
+            )
+            if use_ht_128:
+                if aligned128 < aligned:
+                    init_logger("vllm.hcu.step5_deepep").info_once(
+                        "Step5 W4A8 HT reduces expert padding using actual counts", scope="all",
+                    )
+                aligned = aligned128
+            gathered = _resize_cache(workspace13.view(dtype=torch.int8), (aligned, K))
+            if use_ht_128:
+                from .step5_ht_permute import permute
+
+                aq, scales, indices, inverse, _ = permute(
+                    hidden_states, input_scale, routes[1], expert_tokens_meta.expert_num_tokens,
+                    gathered, alignment=128,
+                )
+                expert_tokens_meta._step5_ht_inverse = inverse
+                init_logger("vllm.hcu.step5_deepep").info_once(
+                    "Step5 W4A8 local HT: alignment=128 active", scope="all",
+                )
+            elif fused_scatter is not None:
                 aq, scales, indices, inverse = fused_scatter
                 if aq.dtype != torch.int8 or aq.shape[1] != K:
                     raise ValueError("Step5 W4A8 fused scatter requires matching INT8 expert rows")
@@ -296,11 +326,10 @@ def _make_experts_class(phase, backend="deepgemm"):
                     expert_tokens_meta=expert_tokens_meta,
                     aq_out=gathered,
                 )
-            # EP8 local HT permutation has 256-row expert boundaries, including
-            # the padded tail. Other dispatchers keep their existing mode.
+            # Preserve local HT mode when using the 128-row WASP layout.
             local_ht = (
                 is_prefill and (N, K, topk) == (3072, 4096, 8)
-                and aligned % 256 == 0 and inverse is not None
+                and (use_ht_128 or aligned % 256 == 0) and inverse is not None
                 and getattr(expert_tokens_meta, "_step5_ht_inverse", None) is inverse
             )
             if local_ht:
