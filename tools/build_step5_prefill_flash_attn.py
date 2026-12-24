@@ -22,29 +22,23 @@ DEVICE_FLAGS = [
 ]
 
 
-def _build_dsa(sparse: Path, work: Path, aicc: str, *, paged_mmac: bool) -> Path:
-    if paged_mmac:
-        name = "step5_dsa_paged_mmac"
-        entry = "step5_dsa_prefill_paged_mmac"
-        metadata = ",\n    const at::Tensor &, const at::Tensor &, int64_t"
-    else:
-        name = "step5_dsa_direct"
-        entry = "step5_dsa_prefill_direct"
-        metadata = ""
+def _build_dsa(sparse: Path, work: Path, aicc: str) -> Path:
+    name = "step5_dsa_paged_mmac"
     source = f"{name}.cu"
     shutil.copy(ROOT / "csrc" / source, sparse)
     bind = work / f"{name}_bind.cpp"
     bind.write_text("""
 #include <torch/extension.h>
 
-std::vector<at::Tensor> step5_dsa_prefill_direct(
-const at::Tensor &, const at::Tensor &, const at::Tensor &, const at::Tensor &,
-const at::Tensor &, int64_t, int64_t, c10::optional<double>, double, doublePAGE_METADATA);
+std::vector<at::Tensor> step5_dsa_prefill_paged_mmac(
+    const at::Tensor &, const at::Tensor &, const at::Tensor &, const at::Tensor &,
+    const at::Tensor &, int64_t, int64_t, c10::optional<double>, double, double,
+    const at::Tensor &, const at::Tensor &, int64_t);
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-m.def("direct", &step5_dsa_prefill_direct);
+    m.def("direct", &step5_dsa_prefill_paged_mmac);
 }
-""".replace("PAGE_METADATA", metadata).replace("step5_dsa_prefill_direct", entry))
+""")
     os.environ["PYTORCH_NVCC"] = aicc
     os.environ["PYTORCH_ROCM_ARCH"] = "gfx938"
     os.environ.setdefault("MAX_JOBS", "3")
@@ -76,11 +70,9 @@ def build(source: Path, output: Path, aicc: str) -> None:
         source_tree = work / "csrc"
         shutil.copytree(source / "csrc/flash_attn_cutlass", source_tree / "flash_attn_cutlass")
         sparse = source_tree / "flash_attn_cutlass/src/sparse"
-        dsa = _build_dsa(sparse, work, aicc, paged_mmac=False)
-        dsa_paged = _build_dsa(sparse, work, aicc, paged_mmac=True)
-        for binary in (dsa, dsa_paged):
-            binary.replace(output / binary.name)
-            print(output / binary.name)
+        binary = _build_dsa(sparse, work, aicc)
+        binary.replace(output / binary.name)
+        print(output / binary.name)
 
 
 if __name__ == "__main__":

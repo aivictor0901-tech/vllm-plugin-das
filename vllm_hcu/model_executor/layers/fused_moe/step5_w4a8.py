@@ -48,6 +48,8 @@ def _make_experts_class(phase, backend="deepgemm"):
     # Initialize the public package before HCU replacement modules, avoiding
     # the partial deep_gemm_utils import cycle seen in the original probe.
     import vllm.model_executor.layers.fused_moe  # noqa: F401 - initialize before HCU adapters
+    if os.environ.get("VLLM_HCU_STEP5_W4A8_HUMMING", "0") == "1":
+        backend = "humming"
     from vllm_hcu.model_executor.layers.quantization import (
         slimquant_w4a8_deepgemm_runtime as dg,
     )
@@ -62,18 +64,14 @@ def _make_experts_class(phase, backend="deepgemm"):
     ht_reduce = os.getenv("HCU_STEP5_HT_REDUCE") == "1"
     agrs_inverse_reduce = os.getenv("HCU_STEP5_AGRS_INVERSE_REDUCE", "0") == "1"
 
-    def expert_gemm(a, b, output, indices, config):
+    def expert_gemm(a, b, output, indices, config, expert_counts=None, expert_offsets=None):
         mode = config["MODE"]
-        op(
-            a[0],
-            b[0],
-            output,
-            a[1].contiguous(),
-            b[1].contiguous(),
-            indices.contiguous(),
-            mode,
-            prefill_wasp and mode == 1006,
-        )
+        if backend == "humming":
+            op(a[0], b[0], output, a[1].contiguous(), b[1].contiguous(),
+               indices.contiguous(), expert_counts, expert_offsets, ht_wasp)
+        else:
+            op(a[0], b[0], output, a[1].contiguous(), b[1].contiguous(),
+               indices.contiguous(), mode, prefill_wasp and mode == 1006)
         return output
 
     class Step5W4A8Experts(dg.DeepEPDeepGemmW4A8ContiguousExperts):
@@ -271,16 +269,24 @@ def _make_experts_class(phase, backend="deepgemm"):
                     )
                 aligned = aligned128
             gathered = _resize_cache(workspace13.view(dtype=torch.int8), (aligned, K))
+            humming_offsets = None
             if use_ht_128:
                 from .step5_ht_permute import permute
 
+                if backend == "humming":
+                    humming_offsets = torch.empty(
+                        E + 1, device=hidden_states.device, dtype=torch.int32
+                    )
+
                 aq, scales, indices, inverse, _ = permute(
                     hidden_states, input_scale, routes[1], expert_tokens_meta.expert_num_tokens,
-                    gathered, alignment=128,
+                    gathered, alignment=128, expert_offsets=humming_offsets,
                 )
                 expert_tokens_meta._step5_ht_inverse = inverse
                 init_logger("vllm.hcu.step5_deepep").info_once(
-                    "Step5 W4A8 local HT: alignment=128 active", scope="all",
+                    "Step5 W4A8 local HT: alignment=128 active, Humming offsets fused in permute"
+                    if humming_offsets is not None else "Step5 W4A8 local HT: alignment=128 active",
+                    scope="all",
                 )
             elif fused_scatter is not None:
                 aq, scales, indices, inverse = fused_scatter
@@ -340,6 +346,18 @@ def _make_experts_class(phase, backend="deepgemm"):
                     mode, ht_wasp, ht_reduce,
                 )
             indices = indices.to(torch.int32).contiguous()
+            if (
+                humming_offsets is None
+                and backend == "humming"
+                and expert_tokens_meta is not None
+                and expert_tokens_meta.expert_num_tokens is not None
+            ):
+                from vllm_hcu.model_executor.layers.quantization.w4a8_adapter import (
+                    aligned_expert_offsets_from_counts,
+                )
+                humming_offsets = aligned_expert_offsets_from_counts(
+                    expert_tokens_meta.expert_num_tokens, alignment=128 if use_ht_128 else 256
+                )
             gateup = _resize_cache(workspace2, (aligned, N))
             expert_gemm(
                 (aq, scales),
@@ -347,6 +365,12 @@ def _make_experts_class(phase, backend="deepgemm"):
                 gateup,
                 indices,
                 config={"MODE": mode},
+                expert_counts=(
+                    expert_tokens_meta.expert_num_tokens
+                    if backend == "humming" and expert_tokens_meta is not None
+                    else None
+                ),
+                expert_offsets=humming_offsets,
             )
             intermediate = _resize_cache(
                 workspace13.view(dtype=torch.int8), (aligned, N // 2)
@@ -422,6 +446,12 @@ def _make_experts_class(phase, backend="deepgemm"):
                 down,
                 indices,
                 config={"MODE": mode},
+                expert_counts=(
+                    expert_tokens_meta.expert_num_tokens
+                    if backend == "humming" and expert_tokens_meta is not None
+                    else None
+                ),
+                expert_offsets=humming_offsets,
             )
             if defer:
                 output._step5_push = (down, inverse, topk_weights)

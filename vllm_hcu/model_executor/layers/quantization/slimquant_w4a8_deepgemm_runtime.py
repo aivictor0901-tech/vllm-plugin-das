@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import functools
+import os
 
 import torch
 
@@ -73,6 +74,38 @@ def fuse_silu_mul_clamp_quant(*args, **kwargs):
     )
 
     return dpsk_v4_deep_gemm_moe.fuse_silu_mul_clamp_quant(*args, **kwargs)
+
+
+def _humming_grouped_w4a8_gemm(
+    inputs: torch.Tensor,
+    input_scale: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    expert_ids: torch.Tensor,
+    experts: int,
+    output: torch.Tensor,
+    offsets: torch.Tensor | None = None,
+) -> None:
+    from humming.ops.hip_w4a8 import hip_w4a8_gemm
+
+    if offsets is None:
+        from vllm_hcu.model_executor.layers.quantization.w4a8_adapter import (
+            aligned_expert_offsets,
+        )
+        offsets = aligned_expert_offsets(expert_ids, experts, alignment=256)
+    hip_w4a8_gemm(
+        inputs,
+        weight,
+        input_scale.reshape(-1, 1).contiguous(),
+        weight_scale,
+        expert_layout=offsets,
+        gemm_type="grouped_contiguous",
+        outputs=output,
+        output_dtype=output.dtype,
+        weight_format="mmac_n32",
+        schedule_id=int(os.environ.get("VLLM_HCU_STEP5_W4A8_HUMMING_SCHEDULE", "0")),
+        valid_shape_m=0,
+    )
 
 
 def _resolve_deepep_ll_prepare_finalize(prepare_finalize):
@@ -217,6 +250,8 @@ class DeepEPDeepGemmW4A8ContiguousExperts(TritonExperts):
         super().__init__(moe_config, quant_config)
         self._deepgemm_w13: torch.Tensor | None = None
         self._deepgemm_w2: torch.Tensor | None = None
+        self._humming_w13: torch.Tensor | None = None
+        self._humming_w2: torch.Tensor | None = None
         logger.info_once(
             "Using SlimQuant W4A8 contiguous HIPC DeepGEMM experts."
         )
@@ -239,6 +274,8 @@ class DeepEPDeepGemmW4A8ContiguousExperts(TritonExperts):
         cache_signature_name = f"{self._CACHE_PREFIX}_source"
         cache_w13_name = f"{self._CACHE_PREFIX}_w13"
         cache_w2_name = f"{self._CACHE_PREFIX}_w2"
+        cache_hw13_name = f"{self._CACHE_PREFIX}_humming_w13"
+        cache_hw2_name = f"{self._CACHE_PREFIX}_humming_w2"
         if getattr(layer, cache_signature_name, None) != signature:
             with torch.no_grad():
                 packed_w13 = pack_w4a8_moe_hipc_weight(
@@ -247,12 +284,26 @@ class DeepEPDeepGemmW4A8ContiguousExperts(TritonExperts):
                 packed_w2 = pack_w4a8_moe_hipc_weight(
                     layer.w2_weight.detach().clone()
                 ).detach()
+                from vllm_hcu.model_executor.layers.quantization.w4a8_adapter import (
+                    int4_bytes_to_offset_words,
+                )
+                from humming.ops.hip_w4a8 import pack_w4a8_n32
+                humming_w13 = pack_w4a8_n32(
+                    int4_bytes_to_offset_words(layer.w13_weight.detach())
+                ).detach()
+                humming_w2 = pack_w4a8_n32(
+                    int4_bytes_to_offset_words(layer.w2_weight.detach())
+                ).detach()
             setattr(layer, cache_w13_name, packed_w13)
             setattr(layer, cache_w2_name, packed_w2)
+            setattr(layer, cache_hw13_name, humming_w13)
+            setattr(layer, cache_hw2_name, humming_w2)
             setattr(layer, cache_signature_name, signature)
 
         self._deepgemm_w13 = getattr(layer, cache_w13_name)
         self._deepgemm_w2 = getattr(layer, cache_w2_name)
+        self._humming_w13 = getattr(layer, cache_hw13_name)
+        self._humming_w2 = getattr(layer, cache_hw2_name)
 
     def moe_problem_size(
         self,
@@ -363,13 +414,38 @@ class DeepEPDeepGemmW4A8ContiguousExperts(TritonExperts):
         )
         m_indices = m_indices.to(dtype=torch.int32).contiguous()
 
+        use_humming = os.environ.get("VLLM_HCU_STEP5_W4A8_HUMMING", "0") == "1"
+        if use_humming:
+            if self._humming_w13 is None or self._humming_w2 is None:
+                raise RuntimeError("Humming W4A8 weights were not packed before apply")
+            from lightop.quant import per_token_quant_int8
+            humming_input, humming_input_scale = per_token_quant_int8(input_tensor)
+            from vllm_hcu.model_executor.layers.quantization.w4a8_adapter import (
+                aligned_expert_offsets_from_counts,
+            )
+            expert_counts = getattr(expert_tokens_meta, "expert_num_tokens", None)
+            humming_offsets = (
+                aligned_expert_offsets_from_counts(expert_counts)
+                if isinstance(expert_counts, torch.Tensor)
+                else None
+            )
+        else:
+            humming_input = humming_input_scale = None
+            humming_offsets = None
+
         gateup_output = _resize_cache(workspace2, (m_aligned, N))
-        m_grouped_w4a8_gemm_nt_contiguous_hipc(
-            (input_tensor, input_scale),
-            (self._deepgemm_w13, self.w1_scale),
-            gateup_output,
-            m_indices,
-        )
+        if use_humming:
+            _humming_grouped_w4a8_gemm(
+                humming_input, humming_input_scale, self._humming_w13,
+                self.w1_scale, m_indices, local_num_experts, gateup_output,
+                humming_offsets)
+        else:
+            m_grouped_w4a8_gemm_nt_contiguous_hipc(
+                (input_tensor, input_scale),
+                (self._deepgemm_w13, self.w1_scale),
+                gateup_output,
+                m_indices,
+            )
         activation_out_dim = self.adjust_N_for_activation(N, activation)
         quant_output = _resize_cache(
             workspace13.view(dtype=torch.int8),
@@ -381,12 +457,18 @@ class DeepEPDeepGemmW4A8ContiguousExperts(TritonExperts):
             m_indices,
         )
         down_output = _resize_cache(workspace2, (m_aligned, K))
-        m_grouped_w4a8_gemm_nt_contiguous_hipc(
-            (q_activation, q_activation_scale),
-            (self._deepgemm_w2, self.w2_scale),
-            down_output,
-            m_indices,
-        )
+        if use_humming:
+            _humming_grouped_w4a8_gemm(
+                q_activation, q_activation_scale, self._humming_w2,
+                self.w2_scale, m_indices, local_num_experts, down_output,
+                humming_offsets)
+        else:
+            m_grouped_w4a8_gemm_nt_contiguous_hipc(
+                (q_activation, q_activation_scale),
+                (self._deepgemm_w2, self.w2_scale),
+                down_output,
+                m_indices,
+            )
         deepgemm_unpermute_and_reduce(
             a=down_output,
             topk_ids=topk_ids,

@@ -205,6 +205,7 @@ setup(
             "csrc/*.h",
             "csrc/*.cuh",
             "csrc/*.cu",
+            "csrc/step5_dsa_top512.hip",
             "csrc/*.cpp",
             "csrc/*_LICENSE",
         ]

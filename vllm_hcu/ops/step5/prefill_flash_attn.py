@@ -13,7 +13,6 @@ from vllm_hcu.platforms.envs import optional_custom_op_enabled
 
 logger = init_logger(__name__)
 _NATIVE_DIR = Path(__file__).resolve().parents[2] / "so"
-_DSA_ENV = "VLLM_HCU_STEP5_DSA_DIRECT16"
 _DSA_PAGED_ENV = "VLLM_HCU_STEP5_DSA_PAGED_MMAC"
 
 
@@ -40,11 +39,6 @@ DSA_PAGED_MMAC_ENABLED = optional_custom_op_enabled(os.getenv(_DSA_PAGED_ENV) ==
 _dsa_paged_launch = (
     _load_dsa("step5_dsa_paged_mmac", _DSA_PAGED_ENV) if DSA_PAGED_MMAC_ENABLED else None
 )
-_dsa_launch = (
-    _load_dsa("step5_dsa_direct", _DSA_ENV)
-    if optional_custom_op_enabled(os.getenv(_DSA_ENV) == "1")
-    else None
-)
 
 
 @lru_cache(maxsize=None)
@@ -59,7 +53,7 @@ def try_dsa(
     q, k, v, packed, counts, num_kv_groups, region_size, scale, k_scale, v_scale,
     *, page_table=None, seq_lens=None, page_bound=0,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
-    if _dsa_launch is None and _dsa_paged_launch is None:
+    if _dsa_paged_launch is None:
         return None
     if not (
         q.ndim == 3 and q.shape[0] >= 4096 and q.shape[1:] == (64, 192)
@@ -77,7 +71,7 @@ def try_dsa(
     if (
         # 262,140-token requests need 4,096 pages. With DP8/batch32,
         # one rank may carry four requests, so allow the full 16,384-page call.
-        _dsa_paged_launch is not None and 0 < page_bound <= 16384
+        0 < page_bound <= 16384
         and page_table is not None and seq_lens is not None
         and page_table.ndim == 2 and page_table.stride(1) == 1
         and seq_lens.is_contiguous() and seq_lens.numel() == page_table.shape[0]
@@ -99,8 +93,4 @@ def try_dsa(
             q, k, v, packed, counts, 4, 8, scale, k_scale, v_scale,
             page_table, seq_lens, page_bound,
         )
-    if _dsa_launch is None:
-        return None
-    out, lse = _dsa_launch(q, k, v, packed, counts, 4, 8, scale, k_scale, v_scale)
-    logger.info_once("Step5 DSA prefill: using 16-token direct FP8 KV", scope="local")
-    return out, lse
+    return None

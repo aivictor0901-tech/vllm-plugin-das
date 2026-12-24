@@ -37,6 +37,7 @@ from .step5_text import (
     Step5DecoderLayer,
     _QUANT_TENSOR_SUFFIXES,
     _check_dense_int8_dtype,
+    _finalize_dense_n32,
     _fp32_gemma_rms_norm,
     _validate_int8_loaded_scales,
 )
@@ -307,6 +308,9 @@ class Step5MTP(nn.Module, MixtureOfExperts):
         self.num_redundant_experts = 0
         self.is_dense_mtp = True
         self.moe_layers = []
+
+    def process_weights_after_loading(self) -> None:
+        _finalize_dense_n32(self.model, self.vllm_config)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.get_input_embeddings(input_ids)

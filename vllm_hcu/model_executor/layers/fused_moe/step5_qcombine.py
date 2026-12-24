@@ -18,6 +18,23 @@ def _push(X, Prefix, Ids, Ptr, Rank, N, Slot, CAP: tl.constexpr, G: tl.constexpr
     row = (p % 8) * tl.cdiv(N, 8) + p // 8
     if row >= N:
         return
+    _push_row(X, Prefix, Ids, Ptr, Rank, row, Slot, CAP, G, Inverse, Weights)
+
+
+@triton.jit
+def _push_persistent(X, Prefix, Ids, Ptr, Rank, N, Slot, CAP: tl.constexpr,
+                     G: tl.constexpr, Inverse, Weights):
+    # Limit resident work while the other DBO stream runs permute and Gate/Up.
+    span = tl.cdiv(N, 8)
+    for p in range(tl.program_id(0), span * 8, tl.num_programs(0)):
+        row = (p % 8) * span + p // 8
+        if row < N:
+            _push_row(X, Prefix, Ids, Ptr, Rank, row, Slot, CAP, G, Inverse, Weights)
+
+
+@triton.jit
+def _push_row(X, Prefix, Ids, Ptr, Rank, row, Slot, CAP: tl.constexpr,
+              G: tl.constexpr, Inverse, Weights):
     r = tl.arange(0, 8)
     ends = tl.load(Prefix + r * 8 + Rank)
     dst = tl.sum((row >= ends).to(tl.int32), 0)
@@ -47,6 +64,17 @@ def _push(X, Prefix, Ids, Ptr, Rank, N, Slot, CAP: tl.constexpr, G: tl.constexpr
     q = (y + tl.where(y < 0., -0.5, 0.5)).to(tl.int8)
     tl.store(qptr + col, tl.reshape(q, (4096,)))
     tl.store(sptr + tl.arange(0, 4096 // G), scale)
+
+
+def _launch_fused_push(down, prefix, ids, ptrs, rank, slot, capacity, group,
+                       inverse, weights, *, overlap_gate):
+    n = ids.numel()
+    # Step5 EP8 large prefill on gfx938. Leave short batches on the existing grid.
+    args = (down, prefix, ids, ptrs, rank, n, slot, capacity, group, inverse, weights)
+    if overlap_gate and 36_000 <= n <= 65_536:
+        _push_persistent[(112,)](*args, num_warps=4, enable_fp_fusion=False)
+    else:
+        _push[(triton.cdiv(n, 8) * 8,)](*args, num_warps=8, enable_fp_fusion=False)
 
 
 @triton.jit
@@ -95,7 +123,7 @@ class QCombine:
         self.empty = torch.empty(0, dtype=torch.int32, device=device)
         self.ipc = IpcAllGather(ep.cpu_group, device, capacity * (4096 + 32 * 4))
 
-    def run(self, x, handle, out=None, pending=None):
+    def run(self, x, handle, out=None, pending=None, *, overlap_gate=False):
         prefix, _, _, ids, mask, _ = handle
         n = mask.shape[0]
         if not (
@@ -120,11 +148,9 @@ class QCombine:
             down, inverse, weights = pending
             for tensor in pending:
                 tensor.record_stream(torch.cuda.current_stream())
-            _push[(triton.cdiv(ids.numel(), 8) * 8,)](
-                down, prefix, ids, *args, ids.numel(), self.slot,
-                self.capacity, self.GROUP, inverse, weights,
-                num_warps=8, enable_fp_fusion=False,
-            )
+            _launch_fused_push(down, prefix, ids, *args, self.slot,
+                               self.capacity, self.GROUP, inverse, weights,
+                               overlap_gate=overlap_gate and n == 8192)
             if not getattr(self, "_fused_reported", False):
                 from vllm.logger import init_logger
 

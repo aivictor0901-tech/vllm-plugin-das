@@ -1083,7 +1083,12 @@ def ht_finalize_with_buffer_pair(
         previous_event.current_stream_wait()
         if buffer.rank != qcombine.rank:
             raise RuntimeError("DeepEP and EP rank order differ")
-        combined_x = qcombine.run(fused_expert_output, handle, out=output, pending=pending)
+        # With EP8 pipelining, the first combine can contend with the second
+        # microbatch's Gate/Up. Keep the original grid for the other handoff.
+        combined_x = qcombine.run(
+            fused_expert_output, handle, out=output, pending=pending,
+            overlap_gate=(uid == 0 and getattr(self, "_step5_ep8_pipeline", False)),
+        )
         # Retain only the tensors used on this stream. The receiver still
         # orders the caller's compute stream after all destination writes.
         stream = module.torch.cuda.current_stream()

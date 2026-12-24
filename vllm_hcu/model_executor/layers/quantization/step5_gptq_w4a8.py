@@ -135,7 +135,9 @@ class Step5GPTQW4A8MoEMethod(SlimQuantW4A8Int8AiterMoEMethod):
                        intermediate_size_per_partition, params_dtype, **attrs):
         from vllm_hcu.ops.step5.w4a8 import gemm_backend, require_gemm_op
 
-        if gemm_backend() == "deepgemm" or uses_step5_deepep(self.moe):
+        if gemm_backend() == "deepgemm" or (
+            uses_step5_deepep(self.moe) and gemm_backend() != "humming"
+        ):
             # Fail before reading the 335 GiB checkpoint when an incompatible
             # DeepGEMM wheel is installed.
             require_gemm_op("deepgemm")

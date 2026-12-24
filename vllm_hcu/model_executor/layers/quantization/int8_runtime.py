@@ -11,9 +11,49 @@ import torch
 from .small_m_attention_projection import projection_gemm_op
 _SMALL_M_ATTN_PROJECTION_OP = projection_gemm_op()
 
+_HUMMING_PACKED_CACHE = {}
+
+def _humming_pack_weight(weight):
+    key = (weight.data_ptr(), tuple(weight.shape), weight.dtype, weight.device)
+    packed = _HUMMING_PACKED_CACHE.get(key)
+    if packed is None:
+        from humming.ops.hip_w8a8 import pack_w8a8_n32
+        packed = pack_w8a8_n32(weight.contiguous())
+        _HUMMING_PACKED_CACHE[key] = packed
+    return packed
+
 
 class HcuInt8LinearError(RuntimeError):
     """The explicitly enabled HCU INT8 kernel cannot execute safely."""
+
+
+# Only the TP1 prefill projections with an audited Humming consumer.
+_STEP5_DENSE_N32 = frozenset({
+    (14080, 4096), (14336, 4096), (18688, 4096), (20480, 4096),
+    (3072, 4096), (4096, 1536), (4096, 12288),
+    (27648, 4096), (4096, 13824),
+})
+
+
+def _step5_pack_dense_owner(weight, scale):
+    """Reorder a whole INT8 allocation once. The 5D INT32 view tags its layout."""
+    from humming.ops.hip_w8a8 import pack_w8a8_n32
+
+    if (weight.dtype != torch.int8 or tuple(weight.shape) not in _STEP5_DENSE_N32
+            or not weight.is_cuda or not weight.is_contiguous()
+            or weight.storage_offset() or weight.untyped_storage().nbytes() != weight.numel()
+            or scale.dtype != torch.float32 or scale.device != weight.device
+            or scale.numel() != weight.shape[0]):
+        raise HcuInt8LinearError("Invalid Step5 dense N32 owner")
+    n, k = weight.shape
+    panel = weight.detach().view(torch.int32).view(k // 64, n // 32, 2, 64, 4)
+    # The source and destination of the HIP pack must not alias.
+    tmp = pack_w8a8_n32(weight.detach())
+    if tmp.shape != panel.shape or tmp.dtype != panel.dtype:
+        raise HcuInt8LinearError("Unexpected Humming dense N32 layout")
+    panel.copy_(tmp)
+    return panel
+
 
 
 def _validate_quantized_input(input, x_q, x_scale):
@@ -97,7 +137,8 @@ def apply_int8_linear(
             "HCU hipBLASLt W8A8 linear supports symmetric activations only; "
             "input_zero_point/azp_adj must be None"
         )
-    if input.ndim < 2 or weight.ndim != 2:
+    packed = weight.ndim == 5 and weight.dtype == torch.int32
+    if input.ndim < 2 or (not packed and weight.ndim != 2):
         raise HcuInt8LinearError(
             f"HCU W8A8 linear expects input rank >=2 and weight rank 2, got "
             f"{input.ndim} and {weight.ndim}"
@@ -106,13 +147,19 @@ def apply_int8_linear(
     # Validate storage and geometry before any activation quantization. Empty
     # token owners in DeepEP must still reject malformed checkpoint metadata,
     # but must not launch a quantizer or a zero-M hipBLASLt GEMM.
-    n, k = weight.shape
+    if packed:
+        n, k = weight.shape[1] * 32, weight.shape[0] * 64
+        if (weight.shape[2:] != (2, 64, 4) or (n, k) not in _STEP5_DENSE_N32
+                or not weight.is_contiguous()):
+            raise HcuInt8LinearError("Invalid packed Step5 dense N32 weight")
+    else:
+        n, k = weight.shape
     if k <= 0 or input.shape[-1] != k:
         raise HcuInt8LinearError(
             "HCU W8A8 quantized input/scale shapes: "
             f"K mismatch, activation K={input.shape[-1]}, weight K={k}"
         )
-    if weight.dtype is not torch.int8 or weight_scale.dtype is not torch.float32:
+    if (not packed and weight.dtype is not torch.int8) or weight_scale.dtype is not torch.float32:
         raise HcuInt8LinearError(
             "HCU W8A8 requires int8 weights and float32 weight scales"
         )
@@ -160,41 +207,33 @@ def apply_int8_linear(
         _validate_quantized_input(input, x_q, x_scale)
 
     try:
-        from lightop.gemm_ops import hipblaslt_w8a8_gemm
+        from humming.ops.hip_w8a8 import hip_w8a8_gemm
     except (ImportError, AttributeError) as exc:
-        raise HcuInt8LinearError(
-            "HCU W8A8 linear requires lightop.gemm_ops.hipblaslt_w8a8_gemm"
-        ) from exc
+        raise HcuInt8LinearError("Humming W8A8 GEMM is unavailable") from exc
 
     x_q_2d = x_q.reshape(m, k).contiguous()
     x_scale_2d = x_scale.reshape(m, 1).contiguous()
     weight = weight.contiguous()
     weight_scale = weight_scale.reshape(n, 1).contiguous()
     try:
-        if (os.environ.get("HCU_STEP5_SMALL_M_ATTN_PROJECTION", "0") == "1"
-                and out_dtype == torch.bfloat16 and (n, k) == (13888, 4096)):
-            output = _SMALL_M_ATTN_PROJECTION_OP(x_q_2d, weight, x_scale_2d, weight_scale)
-            status = True
+        if packed:
+            gemm_weight = weight
+            gemm_format = "mmac_n32"
+        elif (n, k) in ((14336, 4096), (14080, 4096), (3072, 4096), (4096, 1536)):
+            gemm_weight = _humming_pack_weight(weight)
+            gemm_format = "mmac_n32"
         else:
-            status, output = hipblaslt_w8a8_gemm(
-                x_q_2d,
-                weight,
-                x_scale_2d,
-                weight_scale,
-                m,
-                n,
-                k,
-                "NT",
-                out_dtype,
-            )
+            gemm_weight = weight
+            gemm_format = "raw"
+        output = hip_w8a8_gemm(
+            x_q_2d, gemm_weight, x_scale_2d, weight_scale,
+            gemm_type="dense", output_dtype=out_dtype, weight_format=gemm_format)
     except Exception as exc:
         raise HcuInt8LinearError(
-            f"HCU hipBLASLt W8A8 GEMM failed for M={m}, N={n}, K={k}"
+            f"Humming W8A8 GEMM failed for M={m}, N={n}, K={k}, weight_shape={tuple(weight.shape)}, weight_dtype={weight.dtype}"
         ) from exc
-    if status is not True or output.shape != (m, n):
-        raise HcuInt8LinearError(
-            "HCU hipBLASLt W8A8 GEMM returned an invalid status or shape"
-        )
+    if output.shape != (m, n):
+        raise HcuInt8LinearError("Humming W8A8 GEMM returned an invalid shape")
     if bias is not None:
         output = output + bias
     return output.view(*input.shape[:-1], n)

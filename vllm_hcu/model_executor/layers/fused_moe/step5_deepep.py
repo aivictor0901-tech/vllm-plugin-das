@@ -27,6 +27,8 @@ from vllm_hcu.model_executor.layers.fused_moe.step5_w4a8_policy import uses_step
 
 logger = init_logger("vllm.hcu.step5_deepep")
 
+_HUMMING_W4A8_CACHE = {}
+
 
 @lru_cache(maxsize=None)
 def _compact_activation_grid(device_index: int) -> int:
@@ -37,6 +39,31 @@ def _gemm(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor,
           a_scale: torch.Tensor, b_scale: torch.Tensor, layout: torch.Tensor,
           expected_m: int, int4: bool, masked: bool) -> None:
     if int4:
+        if os.environ.get("VLLM_HCU_STEP5_W4A8_HUMMING", "0") == "1" and not masked:
+            from vllm_hcu.model_executor.layers.quantization.w4a8_adapter import (
+                aligned_expert_offsets,
+                int4_bytes_to_offset_words,
+                quantize_token_int8_with_scale,
+            )
+            from humming.ops.hip_w4a8 import hip_w4a8_gemm, pack_w4a8_n32
+            key = (b.data_ptr(), tuple(b.shape), b.device)
+            packed = _HUMMING_W4A8_CACHE.get(key)
+            if packed is None:
+                packed = pack_w4a8_n32(int4_bytes_to_offset_words(b.contiguous()))
+                _HUMMING_W4A8_CACHE[key] = packed
+            if a.dtype == torch.int8:
+                q_a = a
+                q_scale = a_scale.reshape(-1, 1).float().contiguous()
+            else:
+                q_a, q_scale = quantize_token_int8_with_scale(a, a_scale)
+            offsets = aligned_expert_offsets(layout, b.size(0), alignment=256)
+            hip_w4a8_gemm(
+                q_a, packed, q_scale, b_scale,
+                expert_layout=offsets, gemm_type="grouped_contiguous",
+                outputs=out, output_dtype=out.dtype,
+                weight_format="mmac_n32", schedule_id=0,
+            )
+            return
         import deepgemm
         fn = (deepgemm.m_grouped_w4a8_gemm_nt_masked_hipc if masked
               else deepgemm.m_grouped_w4a8_gemm_nt_contiguous_hipc)
@@ -274,10 +301,43 @@ def auto_experts_class(int4):
             return True
 
         def process_weights_after_loading(self, layer):
-            base.process_weights_after_loading(self, layer)
-            if int4:
-                from .step5_w4a8 import _generation
-                layer._hcu_step5_w4a8_owner = _generation(layer)
+            if not int4:
+                return base.process_weights_after_loading(self, layer)
+
+            from .step5_w4a8 import _generation
+            from vllm_hcu.ops.step5.w4a8 import _step5_humming_views
+
+            ht = self.ht_experts
+            pc = self.moe_config.moe_parallel_config
+            single_owner = (
+                self._fixed_use_low_latency is False
+                and pc.all2all_backend == "deepep_high_throughput"
+                and self.moe_config.ep_size == 8 and not pc.enable_eplb
+                and os.environ.get("VLLM_HCU_STEP5_W4A8_PROFILE") == "prefill"
+                and getattr(ht, "_hcu_step5_w4a8_gemm_backend", None) == "humming"
+                and tuple(layer.w13_weight.shape) == (44, 3072, 2048)
+                and tuple(layer.w2_weight.shape) == (44, 4096, 768)
+            )
+            layout = "step5_humming_n32_ht"
+            converted = getattr(layer, self._LAYOUT_MARKER, None) == layout
+            if converted:
+                if (not single_owner or
+                        layer._hcu_step5_w4a8_owner != _generation(layer)):
+                    raise RuntimeError("Step5 Humming N32 owner changed; reload from checkpoint")
+            else:
+                base.process_weights_after_loading(self, layer)
+            if single_owner:
+                # Only fixed HT may discard HIPC. Mixed HT/LL shares HIPC with decode.
+                if (ht.w1_scale.data_ptr() != layer.w13_weight_scale.data_ptr()
+                        or ht.w2_scale.data_ptr() != layer.w2_weight_scale.data_ptr()):
+                    raise RuntimeError("Step5 Humming requires the registered scale owners")
+                if not converted:
+                    setattr(layer, self._LAYOUT_MARKER, "packing_step5_humming_n32")
+                ht._deepgemm_w13, ht._deepgemm_w2 = _step5_humming_views(
+                    layer, convert=not converted)
+                setattr(layer, self._LAYOUT_MARKER, layout)
+                logger.info_once("Step5 Humming N32: fixed HT, reused both HIPC owners and FP32 scales")
+            layer._hcu_step5_w4a8_owner = _generation(layer)
 
     return Step5AutoExperts
 

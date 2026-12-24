@@ -5,11 +5,16 @@ from vllm.triton_utils import tl, triton
 
 
 @triton.jit
-def _starts(Counts, Cursors, E: tl.constexpr, ALIGN: tl.constexpr):
+def _starts(Counts, Cursors, Offsets, E: tl.constexpr, ALIGN: tl.constexpr):
     i = tl.arange(0, 64)
     n = tl.load(Counts + i, mask=i < E, other=0)
     n = ((n + ALIGN - 1) // ALIGN) * ALIGN
-    tl.store(Cursors + i, tl.cumsum(n, 0) - n, mask=i < E)
+    starts = tl.cumsum(n, 0) - n
+    tl.store(Cursors + i, starts, mask=i < E)
+    if Offsets is not None:
+        # _routes advances the cursors. Keep immutable starts and the final
+        # padded row count in a separate buffer for both expert projections.
+        tl.store(Offsets + i, starts, mask=i <= E)
 
 
 @triton.jit(do_not_specialize=["slots"])
@@ -38,7 +43,7 @@ def _scatter(X, Scale, Inverse, Out, OutScale, K: tl.constexpr):
             tl.store(OutScale + dest, factor)
 
 
-def permute(x, scale, ids, counts, out, alignment=256):
+def permute(x, scale, ids, counts, out, alignment=256, *, expert_offsets=None):
     # Dispatch counts are per physical expert. Each valid slot gets one
     # destination. Only the transient within-expert order is unspecified.
     rows, k = out.shape
@@ -47,7 +52,13 @@ def permute(x, scale, ids, counts, out, alignment=256):
     inverse = torch.empty(ids.shape, **options)
     experts = torch.full((rows,), -1, **options)
     factors = torch.empty((rows, 1), dtype=scale.dtype, device=x.device)
-    _starts[(1,)](counts, cursors, counts.numel(), alignment, num_warps=1)
+    if expert_offsets is not None and (
+        counts.numel() >= 64 or expert_offsets.shape != (counts.numel() + 1,)
+        or expert_offsets.dtype != torch.int32 or expert_offsets.device != x.device
+        or not expert_offsets.is_contiguous()
+    ):
+        raise ValueError("Invalid Step5 HT expert offsets buffer")
+    _starts[(1,)](counts, cursors, expert_offsets, counts.numel(), alignment, num_warps=1)
     _routes[(triton.cdiv(ids.numel(), 256),)](
         ids, cursors, experts, inverse, ids.numel(), counts.numel(), 256,
         num_warps=4,

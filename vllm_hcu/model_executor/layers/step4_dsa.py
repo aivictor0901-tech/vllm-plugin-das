@@ -158,6 +158,12 @@ PREFILL_FP8_INDEXER = henvs.optional_custom_op_enabled(
     os.environ.get("VLLM_STEP4_DSA_PREFILL_FP8_INDEXER", "1") == "1"
 )
 
+# Only replace the tiled physical R8 selector. One-shot prefill and decode
+# keep their existing paths, including the short-history fast path.
+PREFILL_BUCKET_TOP512 = henvs.optional_custom_op_enabled(
+    os.getenv("HCU_STEP5_DSA_PREFILL_BUCKET_TOP512", "0") == "1"
+)
+
 # Cap the live FP32 prefill matrix. Zero keeps the original one-shot path.
 _DBO_SCORE_REUSE = (
     os.environ.get("HCU_STEP5_EP8_DBO_SCRATCH") == "1"
@@ -4987,6 +4993,13 @@ class Step4Indexer:
         counts = positions.new_empty(groups * tokens)
         need_ids = "prefill" not in FLASH_ATTN_DSA_STAGES
         logical = torch.empty_like(packed) if need_ids else None
+        use_bucket = (
+            PREFILL_BUCKET_TOP512 and PREFILL_FP8_INDEXER and not need_ids
+            and topk == 512 and REGION_BLOCK_SIZE == self.state.regions_per_page == 8
+        )
+        if use_bucket:
+            from vllm_hcu.ops.step5.dsa_top512 import try_bucket_top512
+
         for p in plans:
             keys = None
             for start in range(0, p.qlen, tile):
@@ -5017,9 +5030,15 @@ class Step4Indexer:
                     out=block,
                 )
                 # The selector masks all invisible columns, including zero history.
+                tile_positions = positions[span].repeat(groups)
+                tile_owners = owners[span].repeat(groups)
+                if use_bucket and try_bucket_top512(
+                    block, tile_positions, md.block_table, tile_owners, out[0], out[1],
+                    tile_rows=count, group_stride=tokens,
+                ):
+                    continue
                 prefill_sparse_meta(
-                    block, positions[span].repeat(groups), md.block_table,
-                    owners[span].repeat(groups), topk=topk,
+                    block, tile_positions, md.block_table, tile_owners, topk=topk,
                     regions_per_page=self.state.regions_per_page,
                     return_logical_ids=need_ids, tile_rows=count, group_stride=tokens,
                     fp8_prefill_scores=True,

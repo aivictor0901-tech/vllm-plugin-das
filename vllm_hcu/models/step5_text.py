@@ -253,8 +253,8 @@ MIXED_DENSE_DEQUANT = _MIXED_DENSE_SETTING == "dequant"
 # large, slow hipBLASLt INT8 tile. Zero-pad N to 3584 at construction so the
 # native heuristic selects its small-tile kernels; logical checkpoint rows,
 # channel scales and the single input-quantization boundary stay unchanged.
-# Other shard geometries retain their original 16-channel storage alignment.
-# Large TP1 prefill uses the native W8A8 GEMM with N padded to a multiple of 2048.
+# TP1 prefill keeps the original flag name. Humming uses 256-channel
+# alignment for both the ordinary and the indexer-fused QKVG projections.
 _PREFILL_PAD2048 = (
     os.getenv("HCU_STEP5_PREFILL_PAD2048") == "1"
     and os.getenv("VLLM_HCU_STEP5_W4A8_PROFILE") == "prefill"
@@ -1420,16 +1420,15 @@ class Step5Attention(nn.Module):
         # its existing sixteen-channel alignment and replicated KV-head views.
         nq, ng = wq.shape[0], wg.shape[0]
         tuned = wq.shape[1] == 4096 and nq + ng == 3472 and INT8_QKVG_PAD256
-        if _PREFILL_PAD2048 and wq.shape[1] == 4096 and nq + ng == 13888:
-            align = 2048
-            logger.info_once("Step5 TP1 prefill INT8 QKVG: N=13888 padded to 14336")
-        else:
-            align = 256 if tuned else 16
+        prefill_qkvg = _PREFILL_PAD2048 and wq.shape[1] == 4096 and nq + ng == 13888
+        align = 256 if tuned or prefill_qkvg else 16
+        if prefill_qkvg:
+            logger.info_once("Step5 TP1 prefill INT8 QKVG: N=13888 padded to 14080")
         n = ((nq + ng + align - 1) // align) * align
         fused = torch.zeros((n, wq.shape[1]), dtype=torch.int8, device=wq.device)
         scales = (
             torch.ones((n, 1), dtype=torch.float32, device=wq.device)
-            if tuned or align == 2048 else torch.zeros((n, 1), dtype=torch.float32, device=wq.device)
+            if tuned or prefill_qkvg else torch.zeros((n, 1), dtype=torch.float32, device=wq.device)
         )
         wq.data, wg.data = fused[:nq], fused[nq:nq + ng]
         sq.data = scales[:nq].view(sq.shape)
@@ -1482,7 +1481,8 @@ class Step5Attention(nn.Module):
             self.idx_off, self.idx_n = logical_qkvg, indexer_q.shape[0]
             logical_n = self.idx_off + self.idx_n
             if _PREFILL_PAD2048 and k == 4096 and logical_n == 18512:
-                align = 2048
+                # Keep fused indexer columns contiguous and round N to 73 x 256.
+                align = 256
             else:
                 align = 256 if INT8_QKVG_PAD256 else 16
             n = ((logical_n + align - 1) // align) * align
@@ -2563,7 +2563,8 @@ class Step5DecoderLayer(nn.Module):
             and (self.moe.fold_shared_expert or self.moe._step5_ll_fused_restore
                  or self.moe._step5_ht_norm_quant
                  or getattr(self, "_step5_replicated_shared", False))
-            and _can_fuse_int8_shared_expert(self.moe.share_expert)
+            and (getattr(self.moe.share_expert, "_step5_n32_norm_input", False)
+                 or _can_fuse_int8_shared_expert(self.moe.share_expert))
         ):
             from vllm_hcu.ops.step5.attention_int8 import (
                 add_norm_quant_int8, usable_add_norm_quant_int8,
@@ -3032,6 +3033,69 @@ class Step5Model(nn.Module):
         return loaded_params
 
 
+def _finalize_dense_n32(model, vllm_config):
+    """Pack once after all checkpoint loaders, QKVG and indexer fusion."""
+    if os.getenv("HCU_STEP5_DENSE_N32_OWNER", "0") != "1":
+        return
+    pc = vllm_config.parallel_config
+    if not (
+        _PREFILL_PAD2048 and MIXED_DENSE_INT8 and not MIXED_DENSE_DEQUANT
+        and henvs.custom_quantization_gemm_enabled()
+        and vllm_config.model_config.enforce_eager
+        and pc.tensor_parallel_size == 1 and pc.pipeline_parallel_size == 1
+        and pc.data_parallel_size == 8 and pc.enable_expert_parallel
+        and pc.all2all_backend == "deepep_high_throughput"
+    ):
+        return
+
+    from vllm_hcu.model_executor.layers.quantization.int8_runtime import (
+        _STEP5_DENSE_N32, _step5_pack_dense_owner,
+    )
+
+    def pack_linear(layer):
+        w = layer.weight
+        if (w.dtype != torch.int8 or tuple(w.shape) not in _STEP5_DENSE_N32
+                or not getattr(getattr(layer, "scheme", None),
+                               "_vllm_hcu_w8a8_int8_applied", False)
+                or getattr(layer, "input_zero_point", None) is not None
+                or getattr(layer, "azp_adj", None) is not None):
+            return
+        w.data = _step5_pack_dense_owner(w, layer.weight_scale)
+
+    for block in model.modules():
+        if not isinstance(block, Step5DecoderLayer):
+            continue
+        attn = block.self_attn
+        w = attn.qkvg_int8_weight
+        if (w is not None and w.dtype == torch.int8
+                and tuple(w.shape) in _STEP5_DENSE_N32
+                and (attn.indexer is None or getattr(attn, "_int8_indexer_fused", False))):
+            attn.qkvg_int8_weight = _step5_pack_dense_owner(w, attn.qkvg_int8_scale)
+            # The logical slices are no longer valid linear weights.
+            _free_weight(attn.qkv_proj.weight)
+            _free_weight(attn.g_proj.weight)
+        if getattr(attn, "_owner_projection_group", None) is None:
+            pack_linear(attn.o_proj)
+        if block.use_moe:
+            moe = block.moe
+            if (not moe._step5_deepep or moe._step5_ll_fused_restore
+                    or moe._step5_replicated_shared or moe.fold_shared_expert
+                    or getattr(moe.gate, "_fused_shared", None) is not None):
+                continue
+            mlp = moe.share_expert
+            # Keep the pre-quantized FFN input contract. Raw Triton router
+            # fusion is excluded above and must never read an N32 panel.
+            mlp._step5_n32_norm_input = (
+                getattr(mlp, "_step5_n32_norm_input", False)
+                or _can_fuse_int8_shared_expert(mlp)
+            )
+        else:
+            mlp = block.mlp
+        pack_linear(mlp.gate_up_proj)
+        pack_linear(mlp.down_proj)
+
+
+
 class Step5ForCausalLM(nn.Module, SupportsPP, MixtureOfExperts):
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_substr={".share_expert.": ".moe.share_expert."}
@@ -3111,6 +3175,7 @@ class Step5ForCausalLM(nn.Module, SupportsPP, MixtureOfExperts):
             for module in self.model.modules():
                 if isinstance(module, Step5Attention):
                     module._quantize_int8_indexer()
+        _finalize_dense_n32(self.model, self.model.vllm_config)
 
     def forward(
         self,
