@@ -68,6 +68,7 @@ from vllm_hcu.model_executor.layers.step4_dsa_kernels import (
     indexer_logits,
     indexer_norm_rope,
     merge_split_states,
+    prefill_indexer_logits,
     prefill_sparse_meta,
     round_activations_e4m3,
     sparse_attention_decode,
@@ -92,6 +93,14 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm_hcu.platforms import envs as henvs
+from vllm_hcu.v1.step5_pcp import (
+    gather_global_tokens,
+    get_step5_pcp_metadata,
+    global_cache_slot_mapping,
+    mask_local_padding,
+    scoring_rows,
+    step5_pcp_enabled,
+)
 
 logger = init_logger("vllm.step5.step4_dsa")
 
@@ -142,7 +151,41 @@ DENSE_EQUIV = os.environ.get("VLLM_STEP4_DSA_DENSE_EQUIV", "0") == "1"
 # then made at full length. That peak is bounded by --max-num-batched-tokens and
 # freed immediately, which is why the default is still 0; set
 # VLLM_STEP4_DSA_Q_CHUNK to a positive token count to trade it back.
-INDEXER_Q_CHUNK = int(os.environ.get("VLLM_STEP4_DSA_Q_CHUNK", "0"))
+INDEXER_Q_CHUNK = (
+    int(os.environ.get("VLLM_STEP4_DSA_Q_CHUNK", "0"))
+    if henvs.custom_ops_enabled()
+    else 0
+)
+
+# Prefill indexer scoring through ``prefill_indexer_logits`` (causal tile skip, fp8
+# MFMA on the already-e4m3 q and summary keys) instead of the bf16 full-rectangle
+# ``indexer_logits``. 0 restores the old path, e.g. to bisect a selection change.
+PREFILL_FP8_INDEXER = henvs.optional_custom_op_enabled(
+    os.environ.get("VLLM_STEP4_DSA_PREFILL_FP8_INDEXER", "1") == "1"
+)
+
+# Opt-in BF16 compute over the existing FP8 summary/query storage. Keep the
+# causal tile skip and avoid converting the full summary pool per layer.
+PREFILL_BF16_INDEXER = henvs.optional_custom_op_enabled(
+    os.environ.get("VLLM_STEP5_PCP_BF16_INDEXER", "0") == "1"
+)
+if PREFILL_BF16_INDEXER and PREFILL_FP8_INDEXER:
+    raise ValueError("BF16 indexer requires VLLM_STEP4_DSA_PREFILL_FP8_INDEXER=0")
+PREFILL_CAUSAL_INDEXER = PREFILL_FP8_INDEXER or PREFILL_BF16_INDEXER
+BF16_INDEXER_BLOCK_Q = int(os.environ.get("VLLM_STEP5_BF16_INDEXER_BLOCK_Q", "32"))
+BF16_INDEXER_BLOCK_K = int(os.environ.get("VLLM_STEP5_BF16_INDEXER_BLOCK_K", "128"))
+if PREFILL_BF16_INDEXER and (
+    BF16_INDEXER_BLOCK_Q not in (32, 64, 128) or BF16_INDEXER_BLOCK_K not in (64, 128)
+):
+    raise ValueError("BF16 indexer tile must be Q32/64/128 and K64/128")
+
+# Bound the score tensor itself by selecting each query chunk before scoring
+# the next. Unlike INDEXER_Q_CHUNK this also bounds the top-k workspace.
+# Uses the existing reference scorers/selectors; 0 keeps the original path.
+MEMORY_TRACE = os.environ.get("VLLM_STEP5_MEMORY_TRACE", "0") == "1"
+PREFILL_PLAN_CHUNK = int(os.environ.get("VLLM_STEP4_DSA_PREFILL_PLAN_CHUNK", "0"))
+if PREFILL_PLAN_CHUNK < 0:
+    raise ValueError("VLLM_STEP4_DSA_PREFILL_PLAN_CHUNK must be nonnegative")
 
 # Decode score width, in regions, for the CUDA-graph-captured path. A graph
 # replays the launch arguments it recorded, so the [rows, regions] score tensor
@@ -152,7 +195,17 @@ INDEXER_Q_CHUNK = int(os.environ.get("VLLM_STEP4_DSA_Q_CHUNK", "0"))
 # server started with --max-model-len 65536 does an eighth of the region scan a
 # 512K one does. Set this only to go *below* max_model_len deliberately -- a
 # batch whose real history exceeds it is rejected loudly, never truncated.
-GRAPH_REGIONS_OVERRIDE = int(os.environ.get("VLLM_STEP4_DSA_GRAPH_REGIONS", "0"))
+GRAPH_REGIONS_OVERRIDE = (
+    int(os.environ.get("VLLM_STEP4_DSA_GRAPH_REGIONS", "0"))
+    if henvs.custom_ops_enabled()
+    else 0
+)
+_HOT_CONTEXT_EAGER_FALLBACK = (
+    henvs.custom_ops_enabled()
+    and int(os.environ.get("HCU_STEP5_CONTEXT_GRAPH_REGIONS", "0")) > 0
+)
+if _HOT_CONTEXT_EAGER_FALLBACK and GRAPH_REGIONS_OVERRIDE != int(os.environ["HCU_STEP5_CONTEXT_GRAPH_REGIONS"]):
+    raise ValueError("Step5 hot context width must match the decode graph width")
 
 # Debug switch for the host-side slot derivation in _decode_schedule. When set,
 # the slots computed from the block table's host mirror are checked against the
@@ -285,7 +338,7 @@ else:
     def _flash_attn_dsa_ops_available() -> bool:
         """Whether flash_attn here exposes the sparse ops at all.
 
-        HCU builds ship ``fa_sparse_attention_{prefill,decode}`` but not their
+        DCU builds ship ``fa_sparse_attention_{prefill,decode}`` but not their
         ``_fp8`` siblings, and the fp8 variants are what an fp8-KV step5 run
         needs. Probing once here turns "VLLM_HCU_USE_FLASH_ATTN is set" into an
         availability decision instead of an ImportError several minutes into
@@ -293,7 +346,7 @@ else:
         layers (which use a different flash_attn entry point and are unaffected).
         """
         # Probe exactly what _flash_attn_dsa_ops() imports, including the _fp8
-        # variants. Checking only the bf16 pair is not enough: a HCU build can
+        # variants. Checking only the bf16 pair is not enough: a DCU build can
         # ship fa_sparse_attention_{prefill,decode} and omit their _fp8
         # siblings, which is precisely the case this guard exists for.
         try:
@@ -364,7 +417,7 @@ if FLASH_ATTN_DSA_STAGES & BOLTOPS_STAGES:
 # restores the gated path.
 _FP8_MATH_MODES = {"off": (False, False), "qk": (True, False), "full": (True, True)}
 # HCU default is 'off', not the CUDA-tuned 'full'. The fp8-math branches cast the
-# query to e4m3 and feed the fp8 MMA, and HCU's Triton backend cannot lower them:
+# query to e4m3 and feed the fp8 MMA, and DCU's Triton backend cannot lower them:
 # the tiled hd192 prefill kernel fails in the MLIR pipeline with
 # "Unsupported conversion from 'f8E4M3FN' to 'f32' with rounding mode rtne".
 # That is a compile-time failure, not a numeric one, so the setting is not a
@@ -1507,6 +1560,9 @@ class Step4DSAMetadata:
     # control flow and the one device-to-host read live, and the builder runs
     # eagerly on every step -- including the steps that are only a graph replay.
     schedule: Step4DSASchedule | None = None
+    # Set only by the opt-in Step5 PCP runner after both local and original
+    # global metadata are built. The local query geometry stays unchanged.
+    step5_pcp: Any | None = None
 
 
 class Step4DSAMetadataBuilder(AttentionMetadataBuilder[Step4DSAMetadata]):
@@ -1545,6 +1601,7 @@ class Step4DSAMetadataBuilder(AttentionMetadataBuilder[Step4DSAMetadata]):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self.block_size = kv_cache_spec.block_size
         self._state: Step4DSAState | None = None
+        self._step5_pcp_enabled = step5_pcp_enabled(vllm_config)
         self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
         # Builders are made by initialize_kv_cache, i.e. whenever a new KV
         # cache is bound. 0.28's CUDA graph memory profiling binds a throwaway
@@ -1623,7 +1680,9 @@ class Step4DSAMetadataBuilder(AttentionMetadataBuilder[Step4DSAMetadata]):
             seq_lens=m.seq_lens,
             query_start_loc=m.query_start_loc,
             query_start_loc_cpu=m.query_start_loc_cpu,
-            seq_lens_cpu=m.seq_lens_cpu,
+            # MRV2 0.33 exposes only an upper bound on the host. The tail
+            # scheduler needs exact lengths after speculative rejection.
+            seq_lens_cpu=m.seq_lens.cpu(),
             positions=m.positions,
             max_seq_len=m.max_seq_len,
             block_size=self.block_size,
@@ -1646,6 +1705,7 @@ class Step4DSAMetadataBuilder(AttentionMetadataBuilder[Step4DSAMetadata]):
         state = self._dsa_state()
         if (
             state is not None
+            and not self._step5_pcp_enabled
             and state.graph_decode
             and state.summary is not None  # not yet allocated: first forward
             and num_prefills == 0
@@ -1711,7 +1771,7 @@ class Step4SparseAttentionBackend(AttentionBackend):
         return [STEP4_HEAD_DIM]
 
     @staticmethod
-    def get_supported_kernel_block_sizes() -> list[int | MultipleOf]:
+    def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int | MultipleOf]:
         # A region must not straddle a page: the sparse kernels address a
         # region's tokens as one contiguous run in the flattened cache.
         return [MultipleOf(REGION_BLOCK_SIZE)]
@@ -1995,14 +2055,46 @@ class Step4DSAImpl(AttentionImpl[Step4DSAMetadata]):
         # cache bytes mean.
         k_scale = float(getattr(layer, "_k_scale_float", 1.0))
         v_scale = float(getattr(layer, "_v_scale_float", 1.0))
+        pcp = get_step5_pcp_metadata(attn_metadata)
+        cache_key = key[:num_tokens]
+        cache_value = value[:num_tokens]
+        cache_slots = attn_metadata.slot_mapping
+        if pcp is not None:
+            # Q/output remain local. Only K/V are restored to original request
+            # order, with exactly one write for replicated decode rows.
+            cache_key = gather_global_tokens(cache_key, pcp)
+            cache_value = gather_global_tokens(cache_value, pcp)
+            cache_slots = global_cache_slot_mapping(pcp)
+        global _DSAPCPDBG_COUNT
+        if (os.environ.get("VLLM_STEP5_PCP_DEBUG")
+                and num_tokens == 6
+                and _DSAPCPDBG_COUNT < 8):
+            _DSAPCPDBG_COUNT += 1
+            import sys as _sys
+
+            print(
+                "DSAPCPDBG layer=%s tokens=%d pcp=%s key=%s nzrows=%d "
+                "slots=%s valid=%d head=%s"
+                % (
+                    layer.layer_name, num_tokens, pcp is not None,
+                    tuple(cache_key.shape),
+                    int((cache_key.reshape(int(cache_key.shape[0]), -1) != 0)
+                        .any(dim=1).sum()),
+                    tuple(cache_slots.shape),
+                    int((cache_slots >= 0).sum()),
+                    [int(x) for x in cache_slots[:8].tolist()],
+                ),
+                flush=True, file=_sys.stderr,
+            )
         k_flat, v_flat = self._write_kv(
             kv_cache,
-            key[:num_tokens],
-            value[:num_tokens],
-            attn_metadata.slot_mapping,
+            cache_key,
+            cache_value,
+            cache_slots,
             k_scale,
             v_scale,
         )
+        _maybe_dump_post_write_kv(kv_cache, layer.layer_name)
 
         plan = getattr(layer, "step4_sparse_plan", None)
         if plan is None:
@@ -2016,6 +2108,13 @@ class Step4DSAImpl(AttentionImpl[Step4DSAMetadata]):
                 f"forward step. The indexer op and the attention op have been "
                 f"reordered, and attending to a stale region set would be silent."
             )
+
+        # The local reference owns the tensors until the attention kernels have
+        # been enqueued on this stream. Keeping the consumed prefill plan on all
+        # 23 layers retains ~2.9 GiB at 8192 tokens / 4 KV groups / topk=512.
+        # Preserve capture-time ownership for graph replay as before.
+        if attn_metadata.num_prefills > 0 and not torch.cuda.is_current_stream_capturing():
+            layer.step4_sparse_plan = None
 
         num_kv_groups = self.num_kv_heads
         nd, ndt = attn_metadata.num_decodes, attn_metadata.num_decode_tokens
@@ -2160,6 +2259,8 @@ class Step4DSAImpl(AttentionImpl[Step4DSAMetadata]):
             del lse_p
             output[ndt:num_tokens] = out_p
 
+        if pcp is not None:
+            mask_local_padding(output, pcp)
         return output
 
 
@@ -2183,6 +2284,66 @@ class Step4SparsePlan:
     # graph, and if anything ever reordered them the layer would silently attend
     # to the previous step's regions instead of failing.
     md: Step4DSAMetadata | None = None
+
+
+@triton.jit
+def _prefill_request_indices_kernel(
+    starts_ptr,
+    output_ptr,
+    num_tokens,
+    first_request,
+    num_requests,
+    decode_tokens,
+    STEPS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    rows = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    tokens = rows + decode_tokens
+    low = tl.full((BLOCK,), 0, tl.int32) + first_request
+    high = low + num_requests
+    # Find the first request whose end is after the token. Empty requests
+    # have no output rows, matching repeat_interleave's zero-count behavior.
+    for _ in range(STEPS):
+        middle = (low + high) // 2
+        end = tl.load(
+            starts_ptr + middle + 1,
+            mask=middle < first_request + num_requests,
+            other=2147483647,
+        )
+        after = end <= tokens
+        low = tl.where(after, middle + 1, low)
+        high = tl.where(after, high, middle)
+    tl.store(output_ptr + rows, low, mask=rows < num_tokens)
+
+
+def _prefill_request_indices(
+    starts: torch.Tensor,
+    num_tokens: int,
+    first_request: int,
+    num_requests: int,
+    decode_tokens: int,
+) -> torch.Tensor:
+    """Build row owners without reading GPU counts or copying host metadata.
+
+    DBO hands execution between CPU threads while communication is queued.
+    A blocking H2D copy or repeat_interleave's implicit output-size read in
+    that interval can wait on the sibling thread's unissued GPU work.
+    """
+    output = torch.empty((num_tokens,), dtype=torch.int32, device=starts.device)
+    if num_tokens:
+        assert num_requests > 0
+        _prefill_request_indices_kernel[(triton.cdiv(num_tokens, 256),)](
+            starts,
+            output,
+            num_tokens,
+            first_request,
+            num_requests,
+            decode_tokens,
+            STEPS=num_requests.bit_length(),
+            BLOCK=256,
+            num_warps=4,
+        )
+    return output
 
 
 def build_plan(
@@ -2254,15 +2415,12 @@ def build_plan(
         q_positions = positions[ndt : attn_metadata.num_actual_tokens].to(torch.int32)
         # request_indices maps each score row to its block-table row. Rows are
         # group-major, so the per-token request index tiles once per KV group.
-        starts = attn_metadata.query_start_loc_cpu
-        req_of_token = torch.repeat_interleave(
-            torch.arange(
-                nd,
-                nd + attn_metadata.num_prefills,
-                dtype=torch.int32,
-                device=positions.device,
-            ),
-            (starts[nd + 1 :] - starts[nd:-1]).to(positions.device),
+        req_of_token = _prefill_request_indices(
+            attn_metadata.query_start_loc,
+            q_positions.numel(),
+            nd,
+            attn_metadata.num_prefills,
+            ndt,
         )
         packed, counts, logical_ids = prefill_sparse_meta(
             prefill_logits,
@@ -2284,6 +2442,188 @@ def build_plan(
 
     return plan
 
+
+_DSAPCPDBG_COUNT = 0
+
+
+def _kv_sample(kv_cache, blk, off):
+    """Bytes of the first 16 elements of K and V at (block, token) for one head."""
+    import torch
+
+    if kv_cache.ndim == 5:
+        kk = kv_cache[0][blk, off].flatten()[:16]
+        vv = kv_cache[1][blk, off].flatten()[:16]
+    else:
+        content = int(kv_cache.shape[3])
+        dim = content // 2
+        kk = kv_cache[blk, :, off, :dim].flatten()[:16]
+        vv = kv_cache[blk, :, off, dim:].flatten()[:16]
+    kk = kk.contiguous().view(torch.uint8)
+    vv = vv.contiguous().view(torch.uint8)
+    return (
+        [int(b) for b in kk.cpu().tolist()],
+        [int(b) for b in vv.cpu().tolist()],
+    )
+
+
+_POST_WRITE_STASH: dict = {}
+
+
+def _maybe_dump_post_write_kv(kv_cache, layer_name) -> None:
+    """Sample the request's KV rows after the attention layer wrote them.
+
+    The indexer runs before the attention op writes this step's KV, so a
+    sample taken there reads the previous tenant of the block.  This second
+    record is written from inside the attention impl, right after _write_kv,
+    and only for the layer whose indexer produced the last dump record.
+    """
+    import json
+    import os
+    import time
+
+    path = os.environ.get("VLLM_STEP4_DSA_DUMP_STATE")
+    if not path or not _POST_WRITE_STASH:
+        return
+    if torch.cuda.is_current_stream_capturing():
+        return
+    if _POST_WRITE_STASH.get("layer_name") != layer_name:
+        return
+    stash = dict(_POST_WRITE_STASH)
+    _POST_WRITE_STASH.clear()
+    record = {
+        "t": round(time.time(), 3),
+        "pid": os.getpid(),
+        "host": os.uname().nodename,
+        "phase": "post_write",
+        "plan_t": stash.get("plan_t"),
+        "seq_lens": stash.get("seq_lens"),
+        "slots": stash.get("slots"),
+        "kv_base": (int(kv_cache.data_ptr()) if kv_cache is not None else 0),
+        "kv_regions": [],
+    }
+    try:
+        slots = stash.get("slots") or []
+        rpp = stash.get("rpp") or 1
+        region = stash.get("region") or 1
+        sampled = []
+        if slots and kv_cache is not None and kv_cache.numel() > 0:
+            for slot in slots[:6]:
+                blk = slot // rpp
+                off = (slot % rpp) * region
+                k_bytes, v_bytes = _kv_sample(kv_cache, blk, off)
+                sampled.append({"slot": slot, "block": blk, "off": off,
+                                "k": k_bytes, "v": v_bytes})
+        record["kv_regions"] = sampled
+    except Exception as exc:
+        record["kv_error"] = repr(exc)
+    try:
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record) + chr(10))
+    except Exception:
+        pass
+
+
+def _maybe_dump_state(indexer, md, sched, summary_md, positions=None) -> None:
+    """Debug-only dump of DSA state for short prefill/replay steps.
+
+    Enabled by VLLM_STEP4_DSA_DUMP_STATE=<path>.  Writes one JSON line per
+    step from the first DSA layer on the rank: the per-request plan,
+    summary values for the first score slots, the pending head/tail rows,
+    and the first bytes of the layer's KV page.  Used to compare P's
+    prefill with D's direct prefill and with D's PD replay.
+    """
+    import json
+    import os
+    import time
+
+    path = os.environ.get("VLLM_STEP4_DSA_DUMP_STATE")
+    if not path:
+        return
+    if torch.cuda.is_current_stream_capturing():
+        return
+    state = indexer.state
+    if indexer.slot != state.first_slot:
+        return
+    if md.num_prefills <= 0 or md.num_prefills > 4:
+        return
+    seq_lens = getattr(summary_md, "seq_lens_cpu", None)
+    try:
+        record = {
+            "t": round(time.time(), 3),
+            "pid": os.getpid(),
+            "host": os.uname().nodename,
+            "num_prefills": int(md.num_prefills),
+            "num_actual_tokens": int(md.num_actual_tokens),
+            "seq_lens": [int(x) for x in (seq_lens.tolist()[:8] if seq_lens is not None else [])],
+            "positions": ([int(x) for x in positions[:64].detach().cpu().tolist()]
+                          if positions is not None else None),
+            "slot_mapping": ([int(x) for x in md.slot_mapping[:64].detach().cpu().tolist()]
+                             if getattr(md, "slot_mapping", None) is not None else None),
+            "plans": [],
+        }
+        if record["seq_lens"] and max(record["seq_lens"]) > 128:
+            return
+        flat = None
+        if state.summary is not None:
+            flat = state.summary[indexer.slot].reshape(-1, state.geometry.proxy_dim)
+        for p in sched.requests[:8]:
+            plan = {
+                "row": int(p.row), "past": int(p.past), "qlen": int(p.qlen),
+                "head": int(p.head), "tail": int(p.tail),
+                "nscore": int(p.nscore), "pin": int(p.pending_row_in),
+                "pout": int(p.pending_row_out),
+                "keep": [[int(a), int(b)] for a, b in p.keep_rows],
+            }
+            if p.score_slots is not None and flat is not None:
+                slots = [int(s) for s in p.score_slots[:6].tolist()]
+                plan["score_slots"] = slots
+                plan["summaries"] = [
+                    [float(x) for x in flat[s, :8].float().tolist()] for s in slots
+                ]
+            if p.pending_row_in >= 0 and state.pending_key is not None and p.head > 0:
+                n = min(8, int(p.head))
+                plan["pin_vals"] = [
+                    float(x) for x in
+                    state.pending_key[indexer.slot, p.pending_row_in, :n, :4].float().flatten().tolist()
+                ]
+            if p.pending_row_out >= 0 and state.pending_key is not None:
+                n = min(8, int(p.tail)) or 1
+                plan["pout_vals"] = [
+                    float(x) for x in
+                    state.pending_key[indexer.slot, p.pending_row_out, :n, :4].float().flatten().tolist()
+                ]
+            record["plans"].append(plan)
+        try:
+            kv = indexer.owner.attn.kv_cache
+            rpp = state.regions_per_page
+            region = state.geometry.region_size
+            sampled = []
+            first = record["plans"][0] if record["plans"] else None
+            if (first is not None and first.get("score_slots")
+                    and kv is not None and kv.numel() > 0):
+                for slot in first["score_slots"][:6]:
+                    blk = slot // rpp
+                    off = (slot % rpp) * region
+                    k_bytes, v_bytes = _kv_sample(kv, blk, off)
+                    sampled.append({"slot": slot, "block": blk, "off": off,
+                                    "k": k_bytes, "v": v_bytes})
+            record["kv_regions"] = sampled
+        except Exception as exc:
+            record["kv_error"] = repr(exc)
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record) + chr(10))
+        _POST_WRITE_STASH.clear()
+        _POST_WRITE_STASH.update({
+            "layer_name": indexer.layer_name,
+            "slots": (record["plans"][0].get("score_slots") or [])
+                     if record["plans"] else [],
+            "rpp": int(state.regions_per_page),
+            "region": int(state.geometry.region_size),
+            "seq_lens": record["seq_lens"],
+            "plan_t": record["t"],
+        })
+    except Exception:
+        pass
 
 def _maybe_dump_prefill_plan(packed, counts, q_positions) -> None:
     """Save one real prefill region plan when VLLM_STEP4_DUMP_PLAN names a path.
@@ -2450,18 +2790,28 @@ class Step4PendingTable:
         the whole region by the closing step) must survive until that is known,
         so it stays readable through get() and is only recycled -- oldest
         retirement first, ahead of every live row -- when a row is needed.
+        Rows retired in the previous step retain their normal age until the
+        next schedule has had a chance to protect a speculative rollback.
         """
         row = self._row_of_slot.get(slot)
         if row is not None:
             self._touched[row] = self.step - (1 << 40)
 
     def _free_row(self) -> int:
+        # A row retired by the previous step is still live: the rollback that
+        # needs it is only seen this step, possibly after some other request's
+        # acquire() got here first. Age it like a normal touch; only rows
+        # retired earlier than that are dead and go first.
+        fresh_retired = self.step - 1 - (1 << 40)
         oldest_row, oldest_step = -1, self.step
         for row in range(self.capacity):
             if self._slot_of_row[row] < 0:
                 return row
-            if self._touched[row] < oldest_step:
-                oldest_row, oldest_step = row, self._touched[row]
+            touched = self._touched[row]
+            if touched >= fresh_retired and touched < 0:
+                touched += 1 << 40
+            if touched < oldest_step:
+                oldest_row, oldest_step = row, touched
         if oldest_row < 0:
             raise RuntimeError(
                 f"Step-4 DSA: all {self.capacity} pending region buffers are in use "
@@ -2691,9 +3041,20 @@ class Step4DSAState:
         # so nothing outlives the step (or the graph) it was built in.
         self.step_cache: dict = {}
 
-    def register_layer(self, slot: int) -> None:
+    def register_layer(self, slot: int) -> int:
+        if getattr(self, '_step5_pcp_compact_layers', False):
+            mapping = getattr(self, '_step5_pcp_layer_storage', None)
+            if mapping is None:
+                mapping = self._step5_pcp_layer_storage = {}
+            if slot not in mapping:
+                if self.summary is not None:
+                    raise RuntimeError('Cannot add a DSA layer after compact storage allocation')
+                mapping[slot] = len(mapping)
+            slot = mapping[slot]
         self._registered.add(slot)
-        self.first_slot = min(self._registered)
+        mapping = getattr(self, '_step5_pcp_layer_storage', None)
+        self.first_slot = mapping[min(mapping)] if mapping else min(self._registered)
+        return slot
 
     def reset_allocation(self) -> None:
         """Forget everything sized from, or written against, the bound KV cache.
@@ -2771,13 +3132,17 @@ class Step4DSAState:
         rows = num_blocks * self.regions_per_page
         proxy = self.geometry.proxy_dim
 
+        storage_layers = (len(self._registered) if getattr(self, '_step5_pcp_compact_layers', False)
+                          else self.num_layers)
+        if storage_layers <= 0:
+            raise RuntimeError('DSA storage requires at least one registered local layer')
         self.summary = torch.zeros(
-            (self.num_layers, rows, 1, proxy),
+            (storage_layers, rows, 1, proxy),
             dtype=torch.float8_e4m3fn,
             device=device,
         )
         self.pending_key = torch.zeros(
-            (self.num_layers, self.max_pending + 1, self.geometry.region_size, proxy),
+            (storage_layers, self.max_pending + 1, self.geometry.region_size, proxy),
             dtype=self.dtype,
             device=device,
         )
@@ -2790,7 +3155,7 @@ class Step4DSAState:
             "step4 DSA: %d region summaries x %d layers = %.1f MiB fp8 "
             "(%.1f%% of one DSA layer's KV pool), plus %.1f MiB of pending buffers.",
             rows,
-            self.num_layers,
+            storage_layers,
             self.summary.numel() / 2**20,
             100.0 * self.summary[0].numel() / max(kv_bytes, 1),
             2 * self.pending_key.numel() * self.pending_key.element_size() / 2**20,
@@ -2947,6 +3312,9 @@ class Step4DSAState:
         two agree on the maths but not on the intermediate precision, and the
         difference shows up in bf16 table entries from position 24 onward.
         """
+        limit = int(getattr(self, '_step5_pcp_rope_cache_limit', 0))
+        if limit:
+            max_position = min(int(max_position), limit)
         key = (float(theta), repr(scaling), int(max_position), str(device), dtype)
         cached = self._rope.get(key)
         if cached is None:
@@ -3086,8 +3454,14 @@ class Step4DSAState:
             # needs its head again. Keep every region closed here recoverable:
             # write it back whole and retire (not release) its row at step end.
             keep_rows: list[tuple[int, int]] = []
-            if 1 < qlen <= self.spec_query_len:
-                for j in range(nregions):
+            if 1 < qlen <= self.spec_query_len or (
+                getattr(self, "pd_keep_prefill_tail", False) and not tail
+            ):
+                # A PD consumer replays token N-1. If prefill closes its
+                # region, retain that final region's raw indexer inputs too.
+                keep_indices = (range(nregions) if 1 < qlen <= self.spec_query_len
+                                else (nregions - 1,))
+                for j in keep_indices:
                     if nbuf - j * region < region:
                         break
                     slot = slots[len(slots) - nregions + j]
@@ -3401,14 +3775,14 @@ class Step4DSAState:
         # discarded by the selector's ``history_lengths``.
         sched.max_nscore = widest
         if persistent:
-            if widest > self.graph_regions:
+            if widest > self.graph_regions and not _HOT_CONTEXT_EAGER_FALLBACK:
                 raise RuntimeError(
                     f"Step-4 DSA: a request needs {widest} region scores but the "
                     f"captured decode width is {self.graph_regions}. Raise "
                     f"VLLM_STEP4_DSA_GRAPH_REGIONS or --max-model-len; the width "
                     f"is a graph constant and cannot be grown per step."
                 )
-            sched.graph_regions = self.graph_regions
+            sched.graph_regions = self.graph_regions if widest <= self.graph_regions else 0
         return sched
 
     def _trim_graph_width(self, md: Step4DSAMetadata) -> None:
@@ -3748,7 +4122,7 @@ class Step4DSAState:
 
         sched.max_nscore = widest
         if persistent:
-            if widest > self.graph_regions:
+            if widest > self.graph_regions and not _HOT_CONTEXT_EAGER_FALLBACK:
                 raise RuntimeError(
                     f"Step-4 DSA: a request needs {widest} region scores but the "
                     f"captured decode width is {self.graph_regions}. Raise "
@@ -3760,7 +4134,7 @@ class Step4DSAState:
                     f"Step-4 DSA: {ndt} verify rows overflow the score pool "
                     f"({self._decode_logits.shape[0]} group-major rows)."
                 )
-            sched.graph_regions = self.graph_regions
+            sched.graph_regions = self.graph_regions if widest <= self.graph_regions else 0
         return sched
 
     def finish_layer(self) -> None:
@@ -3781,7 +4155,15 @@ class Step4DSAState:
             return
         # With speculative decoding a closed region may be reopened by a
         # rollback on the next step, so its row is only demoted, not freed.
-        drop = self.pending.retire if self.spec_query_len > 1 else self.pending.release
+        # The Step5 P/D producer needs the same one-step retention even
+        # without speculation: pd_keep_prefill_tail keeps the final region's
+        # rows for step5_pd.capture(), which reads them on the next engine
+        # step, after this teardown has run.
+        keep_alive = (
+            self.spec_query_len > 1
+            or getattr(self, "pd_keep_prefill_tail", False)
+        )
+        drop = self.pending.retire if keep_alive else self.pending.release
         for slot in self._schedule.completed_slots:
             drop(slot)
         self._schedule.completed_slots.clear()
@@ -3885,6 +4267,11 @@ class Step4Indexer:
         num_attention_heads: int,
     ) -> None:
         self.owner = owner
+        # Set by the owner when its own projection GEMM also produces the
+        # indexer's q | k | z | w columns (Step5 VLLM_HCU_STEP5_QKV_INDEXER):
+        # forward then receives that [tokens, 1540]-wide view instead of
+        # hidden_states, and _project skips its GEMM.
+        self.pre_projected = False
         self.geometry = geometry
         self.state = state
         self.slot = dsa_slot
@@ -3968,7 +4355,7 @@ class Step4Indexer:
         owner.sparse_indexer_q.weight.weight_loader = sharded
         owner.sparse_indexer_w.weight.weight_loader = sharded
 
-        state.register_layer(dsa_slot)
+        self.slot = state.register_layer(dsa_slot)
 
         # The op is dispatched by name, because a Python object cannot cross a
         # custom-op boundary. Names are unique per layer per process, and vLLM
@@ -3996,6 +4383,35 @@ class Step4Indexer:
             # Read through the owner, not cached: .cuda() rebinds the buffer.
             self.owner.step4_dsa_plan_token,
         )
+
+    def _pcp_scoring_schedule(self, md: Step4DSAMetadata) -> Step4DSASchedule:
+        """Describe local query scoring without acquiring any pending rows.
+
+        Summary compression owns the original global request schedule. A
+        second call to _general_schedule(local_md) would mutate that pending
+        table for each disjoint DualChunkSwap interval and corrupt tails that
+        are completed on another PCP rank.
+        """
+        cached = getattr(md, "_step5_pcp_scoring_schedule", None)
+        if cached is not None:
+            return cached
+        schedule = Step4DSASchedule()
+        rpp = self.state.regions_per_page
+        for row in scoring_rows(md, self.geometry.region_size):
+            count = row["nscore"]
+            ids = torch.arange(count, device=md.block_table.device, dtype=torch.int64)
+            slots = md.block_table[row["row"], ids // rpp].to(torch.int64) * rpp + ids % rpp
+            schedule.requests.append(_RequestPlan(
+                **row,
+                head=0,
+                buf_start=0,
+                pending_row_in=-1,
+                pending_row_out=-1,
+                tail=0,
+                score_slots=slots,
+            ))
+        md._step5_pcp_scoring_schedule = schedule
+        return schedule
 
     def run(self, hidden_states: torch.Tensor, positions: torch.Tensor) -> int:
         attn = self.owner.attn
@@ -4039,7 +4455,28 @@ class Step4Indexer:
 
         state = self.state
         state.ensure_allocated(kv_cache, hidden_states.device)
-        sched = state.schedule(md)
+        pcp = get_step5_pcp_metadata(md)
+        summary_md = md
+        if pcp is not None:
+            summary_md = pcp.global_attn_metadata
+            if not isinstance(summary_md, Step4DSAMetadata):
+                raise TypeError("Step5 PCP DSA requires original global DSA metadata")
+            if md.num_actual_tokens != pcp.local_num_tokens:
+                raise ValueError("Step5 PCP DSA local metadata/token count mismatch")
+            if pcp.has_global_prefill and md.num_decode_tokens > md.num_decodes:
+                # A small CP shard can be classified as an all-decode verify
+                # batch even when a peer owns a long prefill interval. Use the
+                # general per-query scoring/attention route for those local
+                # multi-token rows, exactly as the ordinary mixed builder does.
+                md.num_prefills += md.num_decodes
+                md.num_decodes = 0
+                md.num_decode_tokens = 0
+                md.num_prefill_tokens = md.num_actual_tokens
+        sched = state.schedule(summary_md)
+        score_sched = (
+            self._pcp_scoring_schedule(md)
+            if pcp is not None and pcp.has_global_prefill else sched
+        )
         if self.slot == state.first_slot:
             state.step_cache = {}
 
@@ -4047,8 +4484,20 @@ class Step4Indexer:
         index_q, index_k, index_z, weights = self._project(
             hidden_states[:num_tokens], positions[:num_tokens], num_tokens
         )
+        if pcp is not None:
+            # Compression must see complete regions in original request order,
+            # including a region whose token inputs span CP ranks or chunks.
+            # Index queries/weights remain local and never incur global scoring.
+            index_k = gather_global_tokens(index_k, pcp)
+            index_z = gather_global_tokens(index_z, pcp)
         self._update_summaries(sched, index_k, index_z)
-        prefill_logits, decode_logits, width = self._score(md, sched, index_q, weights)
+        _maybe_dump_state(self, md, sched, summary_md, positions)
+        chunk_prefill = PREFILL_PLAN_CHUNK > 0 and md.num_prefills > 0 and not (
+            DENSE_EQUIV or score_sched.spec
+        )
+        prefill_logits, decode_logits, width = self._score(
+            md, score_sched, index_q, weights, skip_prefill=chunk_prefill
+        )
 
         topk = max(width, 1) if DENSE_EQUIV else self.geometry.topk
         attn.step4_sparse_plan = build_plan(
@@ -4058,10 +4507,31 @@ class Step4Indexer:
             topk=topk,
             num_kv_groups=self.num_kv_groups,
             regions_per_page=state.regions_per_page,
-            decode_seq_lens=sched.tok_seq if sched.spec else None,
-            decode_table=sched.tok_table if sched.spec else None,
+            decode_seq_lens=score_sched.tok_seq if score_sched.spec else None,
+            decode_table=score_sched.tok_table if score_sched.spec else None,
             step_cache=state.step_cache,
         )
+        if chunk_prefill:
+            attn.step4_sparse_plan.prefill, prefill_width = self._score_prefill_chunked(
+                md, score_sched, index_q, weights, chunk_size=PREFILL_PLAN_CHUNK
+            )
+            width = max(width, prefill_width)
+        if MEMORY_TRACE and md.num_prefills > 0 and self.slot in (
+            state.first_slot, state.num_layers - 1
+        ):
+            free, _ = torch.cuda.mem_get_info()
+            logger.info(
+                "DSA_MEMORY rank=%s slot=%s tokens=%s regions=%s plan_chunk=%s "
+                "allocated=%.3fGiB reserved=%.3fGiB peak_allocated=%.3fGiB "
+                "inactive_split=%.3fGiB device_free=%.3fGiB",
+                torch.distributed.get_rank() if torch.distributed.is_initialized() else 0,
+                self.slot, num_tokens, width, PREFILL_PLAN_CHUNK,
+                torch.cuda.memory_allocated() / 2**30,
+                torch.cuda.memory_reserved() / 2**30,
+                torch.cuda.max_memory_allocated() / 2**30,
+                torch.cuda.memory_stats().get("inactive_split_bytes.all.current", 0) / 2**30,
+                free / 2**30,
+            )
         state.finish_layer()
         return width
 
@@ -4074,11 +4544,11 @@ class Step4Indexer:
         proxy = self.geometry.proxy_dim
 
         q_norm_w, k_norm_w, k_norm_b, w_weight = self._cast_params(hidden_states.dtype)
-        merged = self._merged_projection(hidden_states.dtype)
-        if merged is not None:
+        merged = None if self.pre_projected else self._merged_projection(hidden_states.dtype)
+        if merged is not None or self.pre_projected:
             # One GEMM for q | k | z | w; the outputs are column views of it.
             nq = self.num_heads * proxy
-            out = F.linear(hidden_states, merged)
+            out = hidden_states if self.pre_projected else F.linear(hidden_states, merged)
             index_q = out[:, :nq]
             index_k = out[:, nq : nq + proxy]
             index_z = out[:, nq + proxy : nq + 2 * proxy]
@@ -4119,7 +4589,7 @@ class Step4Indexer:
             # norm's store makes that idempotent pass skippable (q_prerounded).
             round_q=True,
             # Row-strided z is fine: the summary kernels take its row stride.
-            contiguous_z=merged is None,
+            contiguous_z=raw_weights is None,
         )
 
         # Round the fp32 weight to the activation dtype *before* the GEMM and
@@ -4450,6 +4920,8 @@ class Step4Indexer:
         sched: Step4DSASchedule,
         index_q: torch.Tensor,
         weights: torch.Tensor,
+        *,
+        skip_prefill: bool = False,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None, int]:
         """Per-request indexer scores, in the selector's group-major row order.
 
@@ -4496,8 +4968,18 @@ class Step4Indexer:
                 device=device,
             )
         prefill_logits = None
-        if md.num_prefills > 0:
-            prefill_logits = torch.zeros(
+        if md.num_prefills > 0 and not skip_prefill:
+            # Only columns below a row's causal horizon are ever read by the
+            # selector and the scorer writes all of them, so the zero fill is a
+            # dead 128-256 MB store per layer -- except under DENSE_EQUIV, which
+            # relies on the zeros, and the old path with Q chunking (also fine,
+            # kept zeroed for bisecting).
+            alloc = (
+                torch.empty
+                if PREFILL_CAUSAL_INDEXER and not DENSE_EQUIV and INDEXER_Q_CHUNK == 0
+                else torch.zeros
+            )
+            prefill_logits = alloc(
                 (groups * num_prefill_tokens, max(width_prefill, 1)),
                 dtype=torch.float32,
                 device=device,
@@ -4509,11 +4991,33 @@ class Step4Indexer:
             # a paging/metadata bug and nothing else.
             return prefill_logits, decode_logits, max(width_decode, width_prefill)
 
+        prefill_q8 = None
         for plan in sched.requests:
             if plan.nscore == 0:
                 continue
-            keys = summary[plan.score_slots].to(index_q.dtype)
             decode = plan.row < num_decodes
+            if skip_prefill and not decode:
+                continue
+            if PREFILL_CAUSAL_INDEXER and not decode and INDEXER_Q_CHUNK == 0:
+                if prefill_q8 is None:
+                    # One cast for all prefill rows; exact, q is already e4m3-valued.
+                    prefill_q8 = index_q[num_decode_tokens:].to(torch.float8_e4m3fn)
+                first = plan.tok_start - num_decode_tokens
+                prefill_indexer_logits(
+                    prefill_q8[first : first + plan.qlen],
+                    weights[plan.tok_start : plan.tok_start + plan.qlen],
+                    summary[plan.score_slots],
+                    first_position=plan.past,
+                    region_size=REGION_BLOCK_SIZE,
+                    out=prefill_logits,
+                    out_row_base=first,
+                    out_group_stride=num_prefill_tokens,
+                    use_fp8_dot=not PREFILL_BF16_INDEXER,
+                    block_q=BF16_INDEXER_BLOCK_Q if PREFILL_BF16_INDEXER else 128,
+                    block_k=BF16_INDEXER_BLOCK_K if PREFILL_BF16_INDEXER else 128,
+                )
+                continue
+            keys = summary[plan.score_slots].to(index_q.dtype)
             out = decode_logits if decode else prefill_logits
             stride = num_decodes if decode else num_prefill_tokens
             base = plan.row if decode else plan.tok_start - num_decode_tokens
@@ -4535,6 +5039,99 @@ class Step4Indexer:
                 )
 
         return prefill_logits, decode_logits, max(width_decode, width_prefill)
+
+    def _score_prefill_chunked(
+        self,
+        md: Step4DSAMetadata,
+        sched: Step4DSASchedule,
+        index_q: torch.Tensor,
+        weights: torch.Tensor,
+        *,
+        chunk_size: int,
+    ) -> tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], int]:
+        """Run the existing scorers and reference selector in bounded query chunks.
+
+        Selection is independent per query. Preserve request identity, absolute
+        causal positions, and the group-major output expected by attention.
+        Only the selected region IDs survive each chunk, not the full scores.
+        """
+        if chunk_size <= 0:
+            raise ValueError("prefill plan chunk size must be positive")
+        groups = self.num_kv_groups
+        ndt = md.num_decode_tokens
+        tokens = md.num_actual_tokens - ndt
+        topk = self.geometry.topk
+        device = index_q.device
+        packed = torch.empty((groups, tokens, topk + 1), dtype=torch.int32, device=device)
+        logical = torch.empty_like(packed)
+        counts = torch.empty((groups, tokens), dtype=torch.int32, device=device)
+        requests = torch.empty_like(counts)
+        assert md.positions is not None
+        positions = md.positions[ndt:md.num_actual_tokens].to(torch.int32)
+        weights = self._prescaled(weights)
+        summary = self.state.summary[self.slot]
+        width = 0
+        for plan in sched.requests:
+            if plan.row < md.num_decodes:
+                continue
+            width = max(width, plan.nscore)
+            first = plan.tok_start - ndt
+            requests[:, first:first + plan.qlen] = plan.row
+            keys = summary[plan.score_slots] if plan.nscore else None
+            if keys is not None and not PREFILL_CAUSAL_INDEXER:
+                keys = keys.to(index_q.dtype)
+            for begin in range(0, plan.qlen, chunk_size):
+                count = min(chunk_size, plan.qlen - begin)
+                src = plan.tok_start + begin
+                dst = first + begin
+                scores = torch.empty(
+                    (groups * count, max(plan.nscore, 1)), dtype=torch.float32, device=device
+                )
+                if plan.nscore:
+                    if PREFILL_CAUSAL_INDEXER:
+                        prefill_indexer_logits(
+                            index_q[src:src + count].to(torch.float8_e4m3fn),
+                            weights[src:src + count],
+                            keys,
+                            first_position=plan.past + begin,
+                            region_size=REGION_BLOCK_SIZE,
+                            out=scores,
+                            # gfx936: Q128 spills 299 registers (1196 bytes
+                            # private scratch/thread); Q32 has no spills and
+                            # produces bit-identical visible scores.
+                            block_q=BF16_INDEXER_BLOCK_Q if PREFILL_BF16_INDEXER else 32,
+                            block_k=BF16_INDEXER_BLOCK_K if PREFILL_BF16_INDEXER else 128,
+                            use_fp8_dot=not PREFILL_BF16_INDEXER,
+                        )
+                    else:
+                        indexer_logits(
+                            index_q[src:src + count].contiguous(),
+                            weights[src:src + count].contiguous(),
+                            keys,
+                            out=scores,
+                            quantize_keys=False,
+                            q_prerounded=True,
+                        )
+                # With no complete history the selector only appends the
+                # current partial region, so it never reads the empty scores.
+                chunk_requests = requests[:, dst:dst + count].reshape(-1).contiguous()
+                selected, selected_counts, selected_logical = prefill_sparse_meta(
+                    scores,
+                    positions[dst:dst + count].repeat(groups),
+                    md.block_table,
+                    chunk_requests,
+                    topk=topk,
+                    region_size=REGION_BLOCK_SIZE,
+                    regions_per_page=self.state.regions_per_page,
+                    return_logical_ids=True,
+                )
+                packed[:, dst:dst + count].copy_(selected.view(groups, count, topk + 1))
+                logical[:, dst:dst + count].copy_(selected_logical.view(groups, count, topk + 1))
+                counts[:, dst:dst + count].copy_(selected_counts.view(groups, count))
+                del scores, selected, selected_counts, selected_logical, chunk_requests
+            del keys
+        _maybe_dump_prefill_plan(packed.flatten(0, 1), counts.flatten(), positions)
+        return (packed.flatten(0, 1), counts.flatten(), logical.flatten(0, 1), requests.flatten()), width
 
     def _score_decode(
         self,

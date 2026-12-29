@@ -64,6 +64,9 @@ def router_bias_topk_kernel(
     if CHECK_NAN:
         gating_nan = gating != gating
         has_bad = tl.max(gating_nan.to(tl.int32), axis=0) > 0
+        # A NaN row can make argmax choose the first padded expert (352
+        # for Step5). Give discarded rows finite scores on valid lanes.
+        scores = tl.where(has_bad & mask_e, 0.0, scores)
 
     # Triton vector lengths must be powers of two, while the model's top-k
     # need not be. Keep selecting TOPK experts and mask the padded lanes below.
@@ -77,13 +80,17 @@ def router_bias_topk_kernel(
         max_score, max_index = tl.max(scores, axis=0, return_indices=True)
         max_index = max_index.to(tl.int32)
 
+        # Bound the gather even when NaN checking is disabled. Scrubbing
+        # outputs after the loop is too late to protect this read.
+        valid = (max_index >= 0) & (max_index < E)
+        safe_index = tl.where(valid, max_index, 0)
         selected_gating = tl.load(
-            gating_ptr + pid * stride_gm + max_index, mask=True, other=0
+            gating_ptr + pid * stride_gm + safe_index, mask=valid, other=0
         ).to(tl.float32)
         selected_prob = tl.sigmoid(selected_gating)
 
         weights = tl.where(topk_offsets == k, selected_prob, weights)
-        indices = tl.where(topk_offsets == k, max_index, indices)
+        indices = tl.where(topk_offsets == k, safe_index, indices)
 
         weight_sum += selected_prob
         scores = tl.where(offs_e == max_index, -float("inf"), scores)

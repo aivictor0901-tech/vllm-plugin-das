@@ -13,14 +13,17 @@ The three deltas that matter:
   reference implementation.
 * **``partial_rotary_factors`` is 1/3 on full-attention layers**, so the rotary
   dim comes from ``get_rope`` rather than a ``head_dim // 2`` special case.
-* **Only the MoE expert weights are fp8.** Every other weight in the checkpoint
-  is bf16, so ``quant_config`` is handed to ``FusedMoE`` alone. (``FP8_DENSE``
-  and ``FP8_BF16_MOE`` quantize more of them at load time.)
+* **Only the MoE expert weights are fp8.** Every other weight in the fp8
+  checkpoints is bf16, so ``quant_config`` is handed to ``FusedMoE`` alone.
+  (``FP8_DENSE`` and ``FP8_BF16_MOE`` quantize more of them at load time, and
+  ``MIXED_DENSE_INT8`` threads ``quant_config`` into attention, the dense MLPs
+  and the shared MLP for the mixed INT4/INT8 checkpoint, whose routed experts
+  are INT4 W4A8 and whose dense projections are INT8 W8A8.)
 
 Two fp8 checkpoint layouts load through this file unchanged:
 
 ===============  ===========================  ==============================
-                 block (the released weights) channel (converted for HCU)
+                 block (the released weights) channel (converted for DCU)
 ===============  ===========================  ==============================
 quant_method     ``fp8``                      ``compressed-tensors``
 weight scale     ``weight_scale_inv`` (M/128, ``weight_scale`` (M, 1)
@@ -51,8 +54,9 @@ the whole causal history; past that it is a different (denser) model.
 import os
 import re
 import functools
+from contextlib import nullcontext
 import typing
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
 import torch
@@ -76,9 +80,11 @@ from vllm.model_executor.layers.activation import SiluAndMul, SwigluStepAndMul
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
+    MoERunner,
     fused_moe_make_expert_params_mapping,
 )
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
+from vllm.model_executor.layers import linear as _linear
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     LinearMethodBase,
@@ -99,6 +105,7 @@ from vllm_hcu.model_executor.layers.step4_dsa import (
     Step4SparseAttentionBackend,
 )
 from vllm_hcu.models.step5.kernels import router_bias_func
+from vllm_hcu.v1.attention.backends.flash_attn import HcuFlashAttentionBackend
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -114,7 +121,6 @@ from vllm.model_executor.models.utils import (
     WeightsMapper,
     extract_layer_index,
     is_pp_missing_parameter,
-    make_empty_intermediate_tensors_factory,
     make_layers,
     maybe_prefix,
     sequence_parallel_chunk,
@@ -137,6 +143,20 @@ _DSA_INDEXER_SUBSTRINGS = (
 
 # Escape hatch back to the pre-DSA dense path, for A/B against this backend.
 DISABLE_DSA = is_dsa_disabled()
+
+# Apply placement while checkpoint tensors stream through the plugin loader.
+EXPERT_PLACEMENT = (
+    os.environ.get("VLLM_STEP5_EXPERT_PLACEMENT", "")
+    if henvs.custom_ops_enabled()
+    else ""
+)
+_PLACED_TENSOR = re.compile(
+    r"layers\.(\d+)\.moe\.(?:(?:gate|up|down)_proj\.weight(?:_scale(?:_inv)?)?"
+    r"|gate\.weight|router_bias)$"
+)
+_PER_EXPERT_TENSOR = re.compile(
+    r"layers\.(\d+)\.moe\.experts\.(\d+)\."
+)
 
 # Run qkv_proj and g_proj as one GEMM. Both weights become column views of one
 # [hidden, qkv + heads] buffer, so the loaders fill it in place and no
@@ -169,12 +189,91 @@ FP8_DENSE = henvs.optional_custom_op_enabled(
     os.environ.get("VLLM_HCU_STEP5_FP8_DENSE", "0") == "1"
 )
 
+# INT8 supports FULL and PIECEWISE: keep BF16 weights for eager, where the Python
+# LightOp launch overhead can exceed the saved GEMM time. Validated TP4 shapes
+# are selected in ops/step5/int8_dense.py; scope matches FP8_DENSE.
+INT8_DENSE = henvs.optional_custom_op_enabled(
+    os.environ.get("VLLM_HCU_STEP5_INT8_DENSE", "0") == "1"
+)
+if INT8_DENSE and FP8_DENSE:
+    raise ValueError("Step5 INT8_DENSE and FP8_DENSE are mutually exclusive")
+
+# Append DSA q/k/z/w rows to the fused channel-FP8 QKV/gate projection.
+QKV_INDEXER = henvs.optional_custom_op_enabled(
+    os.environ.get("VLLM_HCU_STEP5_QKV_INDEXER", "0") == "1"
+)
+
+# With FP8_DENSE, build the attention projections without bf16 storage and
+# quantize each layer to fp8 as soon as its tensors have been read, so a rank
+# never holds more than a layer or two of bf16 attention weights. Without this
+# every layer's bf16 qkv/g/o weights exist from construction until the post-load
+# quantization (about 19 GiB per rank for Step-5).
+# The 0.33 linear layers allocate their weights eagerly.
+LAZY_FP8_ATTN = hasattr(_linear, "lazy_weight_storage") and FP8_DENSE and os.environ.get(
+    "VLLM_HCU_STEP5_LAZY_FP8_ATTN", "1"
+) == "1"
+
 # Quantize the bf16 routed experts (layers 88-90) to fp8 per output channel at
 # load time, the scheme of the other layers' checkpoint experts, so they run the
 # same fp8 MoE path instead of the bf16 Triton experts. Channel (compressed-
 # tensors) checkpoint only.
 FP8_BF16_MOE = henvs.optional_custom_op_enabled(
     os.environ.get("VLLM_HCU_STEP5_FP8_BF16_MOE", "0") == "1"
+)
+
+# The mixed INT4/INT8 checkpoint quantizes more than the routed experts:
+# attention (qkv/o/g), the dense MLPs and the shared MLP are INT8 W8A8, so the
+# checkpoint's compressed-tensors config has to reach those projections instead
+# of only FusedMoE. lm_head is INT8 there too, but it is folded back to bf16 at
+# load time (_fold_int8_lm_head). Off by default: in the fp8 checkpoints every
+# dense weight is bf16 and their ignore lists are written against checkpoint-
+# side names, so handing them a quant_config would build fp8 projections and
+# cast bf16 weights into them with no scale.
+#
+# Three settings:
+#   0        off (the fp8 checkpoints)
+#   1        build the dense projections INT8 and run W8A8
+#   dequant  build them bf16 and fold the INT8 weights back to bf16 at load
+#            time, the way lm_head is always handled
+# ``dequant`` costs ~2x the dense weight bytes and gives up the W8A8 GEMMs, but
+# it reproduces the dense path of the bf16+fp8 checkpoints exactly, so it both
+# serves as a fallback and isolates whether a numerical problem is in the INT8
+# GEMM or already in the weights and scales.
+_MIXED_DENSE_SETTING = (
+    os.environ.get("VLLM_STEP5_MIXED_DENSE_INT8", "0").strip().lower()
+)
+if _MIXED_DENSE_SETTING not in ("0", "1", "dequant"):
+    raise ValueError(
+        "VLLM_STEP5_MIXED_DENSE_INT8 must be 0, 1 or dequant, got "
+        f"{_MIXED_DENSE_SETTING!r}"
+    )
+MIXED_DENSE_INT8 = _MIXED_DENSE_SETTING in ("1", "dequant")
+MIXED_DENSE_DEQUANT = _MIXED_DENSE_SETTING == "dequant"
+
+# Keep lm_head INT8 instead of folding it to bf16, and run it through the INT8
+# skinny GEMM (skinny_lm_head_int8.py). The head otherwise runs bf16 through the
+# skinny kernel, which moves twice the bytes at the same rate hipBLASLt's W8A8
+# path achieves on an INT8 head, so both current options are ~equal. Keeping the
+# INT8 weights halves the bytes and the skinny schedule keeps the rate, worth
+# 1.10-1.24x on the TP8 shard measured under a CUDA graph.
+#
+# Requires MIXED_DENSE_INT8, since that is what makes the head's INT8 tensors
+# reach the loader at all, and the checkpoint's lm_head must actually be INT8.
+LM_HEAD_INT8_SKINNY = henvs.optional_custom_op_enabled(
+    os.environ.get("VLLM_STEP5_LM_HEAD_INT8_SKINNY", "0") == "1"
+)
+
+# Suffixes that exist only on a quantized layer. Silently dropping one would
+# leave INT8 weights loaded without their scale, so MIXED_DENSE_INT8 treats an
+# unmatched one as a load failure instead.
+_QUANT_TENSOR_SUFFIXES = (
+    ".weight_scale",
+    ".weight_scale_inv",
+    ".weight_zero_point",
+    ".weight_packed",
+    ".weight_shape",
+    ".input_scale",
+    ".input_zero_point",
 )
 
 SWA_FUSED_QK = henvs.optional_custom_op_enabled(
@@ -199,6 +298,12 @@ def _get_step5_swa_fused():
 
 _PACKED_EXPERT_WEIGHT = re.compile(r"\.moe\.(gate|up|down)_proj\.weight$")
 
+_ATTN_CHECKPOINT_WEIGHT = re.compile(
+    r"layers\.(\d+)\.self_attn\.(q_proj|k_proj|v_proj|g_proj|o_proj"
+    r"|sparse_indexer_q|sparse_indexer_k|sparse_indexer_z|sparse_indexer_w)\.weight$"
+)
+_ATTN_LAZY_KINDS = frozenset(("q_proj", "k_proj", "v_proj", "g_proj", "o_proj"))
+
 
 def _unignore_bf16_experts(quant_config: QuantizationConfig | None) -> None:
     """FP8_BF16_MOE: drop the routed-expert entries from the compressed-tensors
@@ -213,6 +318,252 @@ def _unignore_bf16_experts(quant_config: QuantizationConfig | None) -> None:
     if len(kept) != len(ignore):
         logger.info_once("step5: quantizing the bf16 routed experts to fp8")
     quant_config.ignore = kept
+
+
+def _configure_pd_int8(model: nn.Module, vllm_config: VllmConfig) -> None:
+    """Include both the target projections and MTP's independent output heads."""
+    transfer = getattr(vllm_config, "kv_transfer_config", None)
+    if (
+        MIXED_DENSE_INT8 and not MIXED_DENSE_DEQUANT
+        and torch.version.hip
+        and getattr(transfer, "kv_role", None) in ("kv_producer", "kv_consumer")
+        and (transfer.kv_connector_extra_config or {}).get("step5_pd")
+    ):
+        from vllm_hcu.model_executor.layers.quantization.ct_w8a8_step5 import (
+            select_step5_int8_kernels,
+        )
+
+        select_step5_int8_kernels(model, role=transfer.kv_role)
+
+
+def _dense_quant_config(vllm_config: VllmConfig) -> QuantizationConfig | None:
+    """MIXED_DENSE_INT8: the checkpoint's config for the dense projections.
+
+    Returns None for every other checkpoint, which leaves those projections
+    bf16 as before. Which of them end up quantized is still decided by the
+    checkpoint's own config_groups and ignore list.
+    """
+    if not MIXED_DENSE_INT8:
+        return None
+    quant_config = vllm_config.quant_config
+    name = None if quant_config is None else quant_config.get_name()
+    if name != "compressed-tensors":
+        raise ValueError(
+            "VLLM_STEP5_MIXED_DENSE_INT8 needs a compressed-tensors checkpoint; "
+            f"this one reports {name}"
+        )
+    if FP8_DENSE or FP8_BF16_MOE or INT8_DENSE:
+        raise ValueError(
+            "VLLM_STEP5_MIXED_DENSE_INT8 takes the dense precision from the "
+            "checkpoint, while VLLM_HCU_STEP5_FP8_DENSE, "
+            "VLLM_HCU_STEP5_FP8_BF16_MOE and VLLM_HCU_STEP5_INT8_DENSE "
+            "quantize bf16 weights at load time; enable only one of them"
+        )
+    logger.info_once(
+        "step5: attention, dense MLP and shared MLP follow the checkpoint's "
+        "INT8 scheme"
+    )
+    if MIXED_DENSE_DEQUANT:
+        # Build them bf16; _fold_int8_dense turns the checkpoint's INT8 weights
+        # into bf16 on the way in.
+        logger.info_once(
+            "step5: dense INT8 weights are dequantized to bf16 instead of "
+            "running W8A8"
+        )
+        return None
+    return quant_config
+
+
+def _check_dense_int8_dtype(
+    name: str, param: torch.nn.Parameter, loaded_weight: torch.Tensor
+) -> None:
+    """MIXED_DENSE_INT8: refuse a weight whose dtype contradicts its layer.
+
+    ``Parameter.data.copy_`` casts silently, so loading a bf16 checkpoint
+    tensor into an INT8 parameter (or the reverse) produces a model that serves
+    happily and generates noise. Both directions mean the layer's quantization
+    decision disagrees with the checkpoint.
+    """
+    if param.dtype == torch.int8 and loaded_weight.dtype != torch.int8:
+        raise ValueError(
+            f"step5: {name} was built INT8 but the checkpoint tensor is "
+            f"{loaded_weight.dtype}. This layer is not quantized in this "
+            "checkpoint, so the quantization config has to list it under "
+            "'ignore' (its vLLM-side prefix, which is what get_scheme matches)."
+        )
+    if (
+        param.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and loaded_weight.dtype == torch.int8
+    ):
+        raise ValueError(
+            f"step5: {name} was built {param.dtype} but the checkpoint tensor "
+            "is INT8. This layer is quantized in this checkpoint, so either "
+            "the quantization config must target it or it needs "
+            "VLLM_STEP5_MIXED_DENSE_INT8=dequant."
+        )
+
+
+def _fold_int8_dense(
+    weights: Iterable[tuple[str, torch.Tensor]],
+) -> Iterable[tuple[str, torch.Tensor]]:
+    """MIXED_DENSE_DEQUANT: emit every INT8 ``(weight, weight_scale)`` as bf16.
+
+    Covers lm_head and the dense projections in one pass. The INT4 experts are
+    untouched: their checkpoint tensors are ``weight_packed`` INT32, so neither
+    half of the pair matches.
+
+    safetensors keys arrive sorted and ``weight`` sorts before ``weight_scale``,
+    so only a weight is ever buffered, and only until the next key. A scale
+    whose weight was not INT8 -- every routed expert -- streams straight
+    through to the expert mapping.
+    """
+    pending: dict[str, torch.Tensor] = {}
+    for name, weight in weights:
+        base, _, suffix = name.rpartition(".")
+        if suffix == "weight" and weight.dtype == torch.int8:
+            pending[base] = weight
+            continue
+        if suffix == "weight_scale" and base in pending:
+            quantized = pending.pop(base)
+            logger.info_once("step5: dense INT8 weights folded to bf16")
+            yield f"{base}.weight", _dequantize_int8_channel(
+                f"{base}.weight", quantized, weight
+            )
+            continue
+        yield name, weight
+    # INT8 weights whose scale never arrived; the loader reports them by name.
+    for base, weight in pending.items():
+        yield f"{base}.weight", weight
+
+
+def _dequantize_int8_channel(
+    name: str, weight: torch.Tensor, scale: torch.Tensor
+) -> torch.Tensor:
+    """INT8 ``[out, in]`` times a per-output-channel scale, as bf16.
+
+    Row-chunked: the head spans the full vocabulary and every rank dequantizes
+    its own copy of the checkpoint tensor, so materializing the fp32 product in
+    one go would cost several GiB per worker.
+    """
+    if weight.dtype != torch.int8:
+        raise ValueError(
+            f"{name}: INT8 dequantization needs int8 weights, got {weight.dtype}"
+        )
+    if weight.dim() != 2:
+        raise ValueError(f"{name}: expected a 2-D weight, got {tuple(weight.shape)}")
+    if scale.numel() != weight.shape[0]:
+        raise ValueError(
+            f"{name}: weight_scale holds one value per output channel; got "
+            f"{tuple(scale.shape)} for weight {tuple(weight.shape)}"
+        )
+    scale = scale.reshape(-1, 1).to(torch.float32)
+    out = torch.empty(weight.shape, dtype=torch.bfloat16, device=weight.device)
+    rows = max(1, (1 << 23) // weight.shape[1])
+    for start in range(0, weight.shape[0], rows):
+        stop = min(start + rows, weight.shape[0])
+        out[start:stop] = (
+            weight[start:stop].to(torch.float32) * scale[start:stop]
+        ).to(torch.bfloat16)
+    return out
+
+
+def _fold_int8_lm_head(
+    weights: Iterable[tuple[str, torch.Tensor]],
+) -> Iterable[tuple[str, torch.Tensor]]:
+    """MIXED_DENSE_INT8: emit the INT8 lm_head as a single bf16 weight.
+
+    lm_head stays an unquantized ``ParallelLMHead``: it has no INT8 storage (see
+    patch_qwen4_exp_ple_int8.py for what adding one costs), the skinny lm_head
+    GEMM is bf16-only, and folding keeps the checkpoint's weight values while
+    leaving the hidden states unquantized. The weight and its scale arrive in
+    checkpoint order, so whichever comes first waits in ``pending``.
+    """
+    pending: dict[str, torch.Tensor] = {}
+    for name, weight in weights:
+        if name in ("lm_head.weight", "lm_head.weight_scale"):
+            # LM_HEAD_INT8_SKINNY built INT8 storage for the head, so both
+            # tensors have a parameter to land in and must reach the loader.
+            if LM_HEAD_INT8_SKINNY and MIXED_DENSE_INT8:
+                yield name, weight
+                continue
+        if name == "lm_head.weight_scale" or (
+            name == "lm_head.weight" and weight.dtype == torch.int8
+        ):
+            pending[name] = weight
+        else:
+            yield name, weight
+            continue
+        if len(pending) == 2:
+            quantized = pending.pop("lm_head.weight")
+            scale = pending.pop("lm_head.weight_scale")
+            logger.info_once("step5: lm_head INT8 weights folded to bf16")
+            yield (
+                "lm_head.weight",
+                _dequantize_int8_channel("lm_head.weight", quantized, scale),
+            )
+    # An INT8 weight with no scale, or a scale with no weight: pass it through
+    # and let the loader report it against the parameters it actually has.
+    for name, weight in pending.items():
+        yield name, weight
+
+
+def _place_experts(
+    weights: Iterable[tuple[str, torch.Tensor]], moe_layer_ids: list[int]
+) -> Iterable[tuple[str, torch.Tensor]]:
+    """EXPERT_PLACEMENT: index dim 0 of each packed expert tensor and of the
+    router weight/bias with the layer's physical-to-logical map. Done on the
+    stream rather than on the loaded parameters because load_weights may run
+    more than once over parts of the checkpoint."""
+    physical_to_logical = torch.load(
+        EXPERT_PLACEMENT, map_location="cpu", weights_only=True
+    )["physical_to_logical_map"]
+    if (
+        physical_to_logical.ndim != 2
+        or physical_to_logical.shape[0] != len(moe_layer_ids)
+        or physical_to_logical.shape[1] == 0
+        or physical_to_logical.dtype not in (torch.int32, torch.int64)
+    ):
+        raise ValueError("Step5 expert placement must be an integer [MoE layers, experts] map")
+    physical_to_logical = physical_to_logical.to(torch.int64)
+    identity = torch.arange(physical_to_logical.shape[1])
+    for row in physical_to_logical:
+        if not torch.equal(row.sort().values, identity):
+            raise ValueError("Step5 expert placement row is not a permutation")
+    rows = dict(zip(moe_layer_ids, physical_to_logical))
+    logical_to_physical = {
+        layer_idx: torch.argsort(row)
+        for layer_idx, row in rows.items()
+    }
+    logger.info_once("step5: expert placement loaded from %s", EXPERT_PLACEMENT)
+    for name, w in weights:
+        if ".moe.experts." in name:
+            match = _PER_EXPERT_TENSOR.search(name)
+            if match is None:
+                raise ValueError(
+                    f"Step5 expert placement cannot parse checkpoint name {name}"
+                )
+            layer_idx, logical_expert = map(int, match.groups())
+            if layer_idx in logical_to_physical:
+                inverse = logical_to_physical[layer_idx]
+                if logical_expert >= inverse.numel():
+                    raise ValueError(
+                        f"Step5 expert placement index out of range: {name}"
+                    )
+                physical_expert = int(inverse[logical_expert])
+                name = (
+                    name[: match.start(2)]
+                    + str(physical_expert)
+                    + name[match.end(2) :]
+                )
+            yield name, w
+            continue
+        m = _PLACED_TENSOR.search(name)
+        if m is not None and int(m.group(1)) in rows:
+            row = rows[int(m.group(1))]
+            if w.ndim == 0 or w.shape[0] != row.numel():
+                raise ValueError(f"Step5 expert placement shape mismatch: {name} {w.shape}")
+            w = w[row.to(w.device)]
+        yield name, w
 
 
 def _quantize_bf16_experts(
@@ -240,6 +591,52 @@ def _quantize_bf16_experts(
             del x
         yield name, q
         yield name + "_scale", scale
+
+
+def _quantize_attention_as_loaded(
+    layers: Sequence[nn.Module],
+    weights: Iterable[tuple[str, torch.Tensor]],
+) -> Iterable[tuple[str, torch.Tensor]]:
+    """LAZY_FP8_ATTN: bf16 storage for a layer's qkv/g/o weights exists only
+    between its first tensor arriving and its last one being loaded.
+
+    The checkpoint stores each layer's tensors together, so at most a couple of
+    layers are in flight. A tensor counts as loaded when the consumer asks for
+    the next one, so quantization never runs under a loader that is still
+    writing.
+    """
+    seen: dict[int, set[str]] = {}
+    pending: tuple[int, str] | None = None
+
+    def attention(idx: int) -> "Step5Attention | None":
+        if idx >= len(layers):
+            return None
+        attn = getattr(layers[idx], "self_attn", None)
+        return attn if isinstance(attn, Step5Attention) else None
+
+    def loaded(idx: int, kind: str) -> None:
+        attn = attention(idx)
+        got = seen.setdefault(idx, set())
+        got.add(kind)
+        if got >= attn.expected_checkpoint_weights():
+            attn.quantize_loaded_attention()
+            del seen[idx]
+
+    for name, w in weights:
+        if pending is not None:
+            loaded(*pending)
+            pending = None
+        m = _ATTN_CHECKPOINT_WEIGHT.search(name)
+        if m is not None:
+            idx, kind = int(m.group(1)), m.group(2)
+            attn = attention(idx)
+            if attn is not None:
+                if kind in _ATTN_LAZY_KINDS:
+                    attn.materialize_bf16_attention()
+                pending = (idx, kind)
+        yield name, w
+    if pending is not None:
+        loaded(*pending)
 
 
 def dsa_layer_indices(config: Any) -> list[int]:
@@ -290,6 +687,9 @@ class FP32ReplicatedLinear(ReplicatedLinear):
 class BF16FP32RouterLinear(ReplicatedLinear):
     """Router with a bf16 weight and fp32 logits (see ``BF16_ROUTER``)."""
 
+    # The second result is an activation, unlike ReplicatedLinear's extra bias.
+    returns_fused_shared_activation = True
+
     def __init__(self, input_size: int, output_size: int, prefix: str = ""):
         super().__init__(
             input_size,
@@ -322,6 +722,7 @@ class BF16FP32RouterLinear(ReplicatedLinear):
         """Compute ``mlp``'s gate_up + SwigluStep together with the logits for
         decode-sized inputs; ``mlp.forward`` on the same input picks it up."""
         from vllm_hcu.ops.step5.router_gemm import (
+            RSG_MAX_M,
             make_router_shared_workspace,
             router_shared_swiglustep,
         )
@@ -329,6 +730,7 @@ class BF16FP32RouterLinear(ReplicatedLinear):
         assert mlp.limit is not None
         # A list, not an attribute: keep the MLP out of this module's children.
         self._fused_shared = [mlp]
+        mlp.enable_fused_router_shared(RSG_MAX_M)
         self._rsg = router_shared_swiglustep
         if self.weight.is_cuda:
             self._rsg_workspace = make_router_shared_workspace(
@@ -384,7 +786,21 @@ class BF16FP32RouterLinear(ReplicatedLinear):
         return x.float() @ w, None
 
 
-def _fp32_gemma_rms_norm(hidden_size: int, eps: float) -> GemmaRMSNorm:
+def _pcp_residual_rms_norm(
+    norm: GemmaRMSNorm, x: torch.Tensor
+) -> torch.Tensor:
+    # GemmaRMSNorm.forward_native still dispatches through the worker's IR
+    # priority. On gfx936 vllm_c leaves FP32 residual outputs unwritten.
+    from vllm import ir
+
+    return ir.ops.rms_norm.impls["native"].impl_fn(
+        x, norm.weight.float() + 1.0, norm.variance_epsilon
+    )
+
+
+def _fp32_gemma_rms_norm(
+    hidden_size: int, eps: float, *, pcp_residual: bool = False
+) -> GemmaRMSNorm:
     """GemmaRMSNorm holding its weight in fp32, on the native forward path.
 
     Every norm weight in the Step-5 checkpoint is serialized as fp32, and the
@@ -402,7 +818,11 @@ def _fp32_gemma_rms_norm(hidden_size: int, eps: float) -> GemmaRMSNorm:
     norm.weight = nn.Parameter(
         torch.zeros(hidden_size, dtype=torch.float32), requires_grad=False
     )
-    norm._forward_method = norm.forward_native
+    norm._forward_method = (
+        functools.partial(_pcp_residual_rms_norm, norm)
+        if pcp_residual
+        else norm.forward_native
+    )
     return norm
 
 
@@ -427,7 +847,14 @@ class Step5FP8LinearMethod(LinearMethodBase):
             return
         from vllm_hcu.ops.step5.fp8_dense import quantize_weight_fp8
 
+        if getattr(layer, "fp8_wq", None) is not None:
+            return  # already quantized while loading (LAZY_FP8_ATTN)
         w = layer.weight
+        if LAZY_FP8_ATTN and _linear.is_lazy_weight(w):
+            raise RuntimeError(
+                "step5: a lazily allocated attention weight was never loaded; "
+                "the checkpoint is missing tensors for this layer"
+            )
         k, n = layer.input_size_per_partition, layer.output_size_per_partition
         if not _weight_is_kn(w, k, n):
             w = w.t()
@@ -451,6 +878,53 @@ class Step5FP8LinearMethod(LinearMethodBase):
         return out if bias is None else out + bias
 
 
+class Step5INT8LinearMethod(LinearMethodBase):
+    """Load BF16 normally, then cache INT8 for FULL and PIECEWISE graphs.
+
+    Adapted from Step5FP8LinearMethod; the native method and BF16 storage remain
+    available for graph-disabled runs and unprofiled shapes.
+    """
+
+    def __init__(self, native, post: Callable[[], None] | None = None):
+        self.native = native
+        self.post = post
+
+    def create_weights(self, *args, **kwargs):
+        raise NotImplementedError("swapped in after the layer is created")
+
+    def process_weights_after_loading(self, layer: nn.Module) -> None:
+        self.native.process_weights_after_loading(layer)
+        if self.post is not None:
+            self.post()
+            return
+        from vllm_hcu.ops.step5.int8_dense import prepare_weight
+
+        k, n = layer.input_size_per_partition, layer.output_size_per_partition
+        w = layer.weight if _weight_is_kn(layer.weight, k, n) else layer.weight.t()
+        q, scale = prepare_weight(w)
+        for name, value in (("int8_wq", q), ("int8_ws", scale)):
+            if name in layer._buffers:
+                setattr(layer, name, value)
+            else:
+                layer.register_buffer(name, value, persistent=False)
+        layer.int8_n = n
+
+    def apply(self, layer, x, bias=None):
+        from vllm_hcu.ops.step5.int8_dense import graph_enabled, int8_linear
+
+        if getattr(layer, "int8_wq", None) is not None and graph_enabled(x):
+            k, n = layer.input_size_per_partition, layer.output_size_per_partition
+            w = layer.weight if _weight_is_kn(layer.weight, k, n) else layer.weight.t()
+            out = int8_linear(x, layer.int8_wq, layer.int8_ws, layer.int8_n, w)
+            return out if bias is None else out + bias
+        return self.native.apply(layer, x, bias)
+
+
+def _use_int8(*layers: nn.Module) -> None:
+    for layer in layers:
+        layer.quant_method = Step5INT8LinearMethod(layer.quant_method)
+
+
 def _weight_is_kn(w: torch.Tensor, k: int, n: int) -> bool:
     """Whether a bf16 linear weight is stored ``[in, out]`` (HCU VLLM_USE_NN)."""
     if k != n:
@@ -467,6 +941,13 @@ def _free_weight(p: Parameter) -> None:
 def _use_fp8(*layers: nn.Module) -> None:
     for layer in layers:
         layer.quant_method = Step5FP8LinearMethod()
+
+
+def _int8_dense() -> bool:
+    "Whether the dense linears run int8 (gfx936) instead of fp8."
+    from vllm_hcu.ops.step5.fp8_dense import int8_dense
+
+    return int8_dense()
 
 
 class Step5MLP(nn.Module):
@@ -513,6 +994,7 @@ class Step5MLP(nn.Module):
         # buffers holding the same values. The stream check rejects a stale
         # entry when the shared expert runs on the aux stream before the router.
         self.fused_act: tuple[int, torch.Size, torch.Tensor] | None = None
+        self._fused_router_shared_max_m: int | None = None
         self.limit = None
         layer_idx = extract_layer_index(prefix)
         swiglu_limits_shared = getattr(config, "swiglu_limits_shared", None)
@@ -525,26 +1007,64 @@ class Step5MLP(nn.Module):
             self.limit = swiglu_limits_shared[layer_idx]
             self.act_fn = SwigluStepAndMul(limit=self.limit)
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def enable_fused_router_shared(self, max_m: int) -> None:
+        """Keep short fused-router batches on the stream that made the act."""
+        self._fused_router_shared_max_m = max_m
+
+    def requires_main_stream_for_fused_activation(
+        self, hidden_states: torch.Tensor
+    ) -> bool:
+        max_m = getattr(self, "_fused_router_shared_max_m", None)
+        return (
+            max_m is not None
+            and hidden_states.ndim == 2
+            and hidden_states.shape[0] <= max_m
+        )
+
+    def cache_fused_router_activation(
+        self, hidden_states: torch.Tensor, activation: torch.Tensor
+    ) -> None:
+        """Consume the explicit router result in the internal MoE path."""
+        self.fused_act = (
+            torch.cuda.current_stream().cuda_stream,
+            hidden_states.shape,
+            activation,
+        )
+
+    def pop_fused_router_activation(
+        self, hidden_states: torch.Tensor
+    ) -> torch.Tensor | None:
+        """Take a fresh activation on its producer stream, before any handoff."""
         fused, self.fused_act = self.fused_act, None
         if (
             fused is not None
             and fused[0] == torch.cuda.current_stream().cuda_stream
             and fused[1] == hidden_states.shape
         ):
-            intermediate_act = fused[2]
-        else:
+            return fused[2]
+        return None
+
+    def forward_fused_router_activation(
+        self, activation: torch.Tensor
+    ) -> torch.Tensor:
+        """The shared down projection reads only this independent activation."""
+        output, _ = self.down_proj(activation)
+        return output
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        intermediate_act = self.pop_fused_router_activation(hidden_states)
+        if intermediate_act is None:
             gate_up, _ = self.gate_up_proj(hidden_states)
             intermediate_act = self.act_fn(gate_up)
-        output, _ = self.down_proj(intermediate_act)
-        return output
+        return self.forward_fused_router_activation(intermediate_act)
 
 
 class Step5Attention(nn.Module):
     """GQA with qk-norm, a per-head sigmoid output gate, and partial rotary.
 
-    Every weight here is bf16 in the checkpoint, so ``quant_config`` is
-    deliberately not threaded into the projections -- see the module docstring.
+    ``quant_config`` reaches the three projections only for the mixed INT4/INT8
+    checkpoint (MIXED_DENSE_INT8), where they are INT8 W8A8. Every weight here
+    is bf16 in the fp8 checkpoints -- see the module docstring.
     """
 
     def __init__(
@@ -558,6 +1078,7 @@ class Step5Attention(nn.Module):
         qkv_bias: bool = False,
         rope_theta: float | list[float] | None = 10000,
         cache_config: CacheConfig | None = None,
+        quant_config: QuantizationConfig | None = None,
         rope_scaling: dict[str, Any] | None = None,
         prefix: str = "",
         attn_type: str = AttentionType.DECODER,
@@ -612,22 +1133,23 @@ class Step5Attention(nn.Module):
         self.kv_size = self.num_kv_heads * self.head_dim
         self.scaling = self.head_dim**-0.5
         self.rope_theta = rope_theta
-        self.qkv_proj = QKVParallelLinear(
-            hidden_size,
-            self.head_dim,
-            self.total_num_heads,
-            self.total_num_kv_heads,
-            bias=qkv_bias,
-            quant_config=None,
-            prefix=f"{prefix}.qkv_proj",
-        )
-        self.o_proj = RowParallelLinear(
-            self.total_num_heads * self.head_dim,
-            hidden_size,
-            bias=False,
-            quant_config=None,
-            prefix=f"{prefix}.o_proj",
-        )
+        with _linear.lazy_weight_storage(True) if LAZY_FP8_ATTN else nullcontext():
+            self.qkv_proj = QKVParallelLinear(
+                hidden_size,
+                self.head_dim,
+                self.total_num_heads,
+                self.total_num_kv_heads,
+                bias=qkv_bias,
+                quant_config=quant_config,
+                prefix=f"{prefix}.qkv_proj",
+            )
+            self.o_proj = RowParallelLinear(
+                self.total_num_heads * self.head_dim,
+                hidden_size,
+                bias=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.o_proj",
+            )
 
         if rope_scaling is not None and not isinstance(rope_scaling, dict):
             raise ValueError("rope_scaling must be a dict for Step5Attention.")
@@ -639,9 +1161,15 @@ class Step5Attention(nn.Module):
         rope_parameters["rope_theta"] = self.rope_theta
         rope_parameters["partial_rotary_factor"] = partial_rotary_factor
 
+        from vllm.config import get_current_vllm_config
+        from vllm_hcu.v1.step5_pcp_memory import rotary_cache_position
+
+        rope_cache_position = rotary_cache_position(
+            get_current_vllm_config(), max_position, rope_parameters
+        )
         self.rotary_emb = get_rope(
             head_size=self.head_dim,
-            max_position=max_position,
+            max_position=rope_cache_position,
             rope_parameters=rope_parameters,
         )
 
@@ -651,15 +1179,30 @@ class Step5Attention(nn.Module):
         self.register_buffer("qkvg_weight", None, persistent=False)
         self.register_buffer("qkvg_wq", None, persistent=False)
         self.register_buffer("qkvg_ws", None, persistent=False)
+        self.register_buffer("qkvg_int8_wq", None, persistent=False)
+        self.register_buffer("qkvg_int8_ws", None, persistent=False)
         if use_head_wise_attn_gate:
-            self.g_proj = ColumnParallelLinear(
-                hidden_size,
-                self.total_num_heads,
-                bias=False,
-                quant_config=None,
-                prefix=f"{prefix}.g_proj",
-            )
+            with _linear.lazy_weight_storage(True) if LAZY_FP8_ATTN else nullcontext():
+                self.g_proj = ColumnParallelLinear(
+                    hidden_size,
+                    self.total_num_heads,
+                    bias=False,
+                    quant_config=quant_config,
+                    prefix=f"{prefix}.g_proj",
+                )
+            # Skipped for a quantized qkv/g pair: _maybe_fuse_qkvg only accepts
+            # bf16/fp16 weights, so INT8 projections keep their linear methods.
             self._maybe_fuse_qkvg()
+        if INT8_DENSE:
+            _use_int8(self.o_proj)
+            if self.qkvg_weight is not None:
+                self.qkv_proj.quant_method = Step5INT8LinearMethod(
+                    self.qkv_proj.quant_method, post=self._quantize_qkvg_int8
+                )
+            else:
+                _use_int8(self.qkv_proj)
+                if use_head_wise_attn_gate:
+                    _use_int8(self.g_proj)
         if FP8_DENSE:
             _use_fp8(self.o_proj)
             if self.qkvg_weight is not None:
@@ -689,7 +1232,8 @@ class Step5Attention(nn.Module):
             prefix=f"{prefix}.attn",
             per_layer_sliding_window=sliding_window,
             attn_type=attn_type,
-            attn_backend=Step4SparseAttentionBackend if self.is_sparse_layer else None,
+            attn_backend=(Step4SparseAttentionBackend if self.is_sparse_layer
+                          else HcuFlashAttentionBackend),
         )
 
         self.indexer: Step4Indexer | None = None
@@ -723,12 +1267,22 @@ class Step5Attention(nn.Module):
 
         self.max_position_embeddings = max_position
         # Sliding layers: q/k norm + RoPE + q quant + KV cache write in one op.
-        self.swa_fused_qk = SWA_FUSED_QK and _get_step5_swa_fused().can_use(self)
+        from vllm.config import get_current_vllm_config
+        from vllm_hcu.v1.step5_pcp_config import is_step5_pcp
+
+        self._step5_pcp = is_step5_pcp(get_current_vllm_config())
+        self.swa_fused_qk = (
+            SWA_FUSED_QK
+            and not self._step5_pcp
+            and _get_step5_swa_fused().can_use(self)
+        )
         # Gate + fp8 quant of the o_proj input as one op (folded into the SWA
         # decode combine when swa_fused_qk); needs the fused qkvg fp8 GEMM.
         self.fused_gate = (
             FUSED_GATE
             and FP8_DENSE
+            # gate_quant produces fp8 activations; int8 dense cannot take them.
+            and not _int8_dense()
             and use_head_wise_attn_gate
             and self.qkvg_weight is not None
             and isinstance(self.o_proj.quant_method, Step5FP8LinearMethod)
@@ -765,6 +1319,14 @@ class Step5Attention(nn.Module):
         ):
             return
         nq = wq.shape[1]
+        if LAZY_FP8_ATTN and _linear.is_lazy_weight(wq) and _linear.is_lazy_weight(wg):
+            # No storage yet: materialize_bf16_attention builds the fused buffer
+            # and the column views when the first tensor of this layer arrives.
+            fused = torch.empty(1, dtype=wq.dtype, device=wq.device).expand(
+                wq.shape[0], nq + wg.shape[1]
+            )
+            self.register_buffer("qkvg_weight", fused, persistent=False)
+            return
         fused = torch.empty(
             wq.shape[0], nq + wg.shape[1], dtype=wq.dtype, device=wq.device
         )
@@ -772,10 +1334,108 @@ class Step5Attention(nn.Module):
         wg.data = fused[:, nq:]
         self.register_buffer("qkvg_weight", fused, persistent=False)
 
+    def _quantize_qkvg_int8(self) -> None:
+        from vllm_hcu.ops.step5.int8_dense import prepare_weight
+
+        # Match FP8_DENSE + QKV_INDEXER, including the original BF16 rounding
+        # boundary for the indexer head weights. Keep a merged BF16 fallback.
+        if getattr(self, "_int8_qkvg_prepared", False):
+            return
+        w = self.qkvg_weight
+        if QKV_INDEXER and self.indexer is not None:
+            parts = (
+                self.sparse_indexer_q.weight,
+                self.sparse_indexer_k.weight,
+                self.sparse_indexer_z.weight,
+                self.sparse_indexer_w.weight.to(w.dtype),
+            )
+            idx = torch.cat([t.detach().to(w.dtype) for t in parts], 0)
+            self.idx_off, self.idx_n = w.shape[1], idx.shape[0]
+            w = torch.cat([w, idx.t()], 1)
+        q, scale = prepare_weight(w)
+        if q is None:
+            return
+        self.qkvg_int8_wq, self.qkvg_int8_ws = q, scale
+        self.qkvg_weight = w
+        if QKV_INDEXER and self.indexer is not None:
+            self.indexer.pre_projected = True
+            for lin in (self.qkv_proj, self.g_proj, self.sparse_indexer_q,
+                        self.sparse_indexer_k, self.sparse_indexer_z):
+                _free_weight(lin.weight)
+        self._int8_qkvg_prepared = True
+
+    def materialize_bf16_attention(self) -> None:
+        """Allocate this layer's bf16 qkv/g/o weights (LAZY_FP8_ATTN)."""
+        if LAZY_FP8_ATTN and self.qkvg_weight is not None and _linear.is_lazy_weight(self.qkvg_weight):
+            fused = torch.empty(
+                tuple(self.qkvg_weight.shape),
+                dtype=self.qkvg_weight.dtype,
+                device=self.qkvg_weight.device,
+            )
+            nq = self.qkv_proj.weight.shape[1]
+            self.qkv_proj.weight.data = fused[:, :nq]
+            self.g_proj.weight.data = fused[:, nq:]
+            self.qkvg_weight = fused
+        for layer in (self.qkv_proj, self.o_proj) + (
+            (self.g_proj,) if self.use_head_wise_attn_gate else ()
+        ):
+            if LAZY_FP8_ATTN:
+                _linear.materialize_lazy_weight(layer.weight)
+
+    def expected_checkpoint_weights(self) -> frozenset[str]:
+        """Checkpoint tensors that must be read before this layer can be
+        quantized: its projections, and the indexer rows folded into qkvg."""
+        kinds = {"q_proj", "k_proj", "v_proj", "o_proj"}
+        if self.use_head_wise_attn_gate:
+            kinds.add("g_proj")
+        if QKV_INDEXER and self.indexer is not None and self.qkvg_weight is not None:
+            kinds |= {
+                "sparse_indexer_q",
+                "sparse_indexer_k",
+                "sparse_indexer_z",
+                "sparse_indexer_w",
+            }
+        return frozenset(kinds)
+
+    def quantize_loaded_attention(self) -> None:
+        """Run the post-load fp8 quantization now and drop the bf16 weights."""
+        self.o_proj.quant_method.process_weights_after_loading(self.o_proj)
+        self.qkv_proj.quant_method.process_weights_after_loading(self.qkv_proj)
+        if self.use_head_wise_attn_gate and isinstance(
+            self.g_proj.quant_method, Step5FP8LinearMethod
+        ):
+            self.g_proj.quant_method.process_weights_after_loading(self.g_proj)
+
     def _quantize_qkvg(self) -> None:
         from vllm_hcu.ops.step5.fp8_dense import quantize_weight_fp8
 
-        self.qkvg_wq, self.qkvg_ws = quantize_weight_fp8(self.qkvg_weight)
+        if self.qkvg_wq is not None:
+            return  # already quantized while loading (LAZY_FP8_ATTN)
+        w = self.qkvg_weight
+        if LAZY_FP8_ATTN and _linear.is_lazy_weight(w):
+            raise RuntimeError(
+                f"step5: layer {self.layer_idx} attention weights were never "
+                "loaded; the checkpoint is missing tensors for this layer"
+            )
+        if QKV_INDEXER and self.indexer is not None:
+            # [q; k; z; w] as in Step4Indexer._merged_projection (w rounded to
+            # bf16 first), stored [out, in]; qkvg_weight is [in, out].
+            parts = (
+                self.sparse_indexer_q.weight,
+                self.sparse_indexer_k.weight,
+                self.sparse_indexer_z.weight,
+                self.sparse_indexer_w.weight.to(w.dtype),
+            )
+            idx = torch.cat([t.detach().to(w.dtype) for t in parts], 0)
+            self.idx_off = w.shape[1]
+            self.idx_n = idx.shape[0]
+            w = torch.cat([w, idx.t()], 1)
+            self.indexer.pre_projected = True
+            for lin in (
+                self.sparse_indexer_q, self.sparse_indexer_k, self.sparse_indexer_z
+            ):
+                _free_weight(lin.weight)
+        self.qkvg_wq, self.qkvg_ws = quantize_weight_fp8(w)
         self.qkvg_weight = None
         _free_weight(self.qkv_proj.weight)
         _free_weight(self.g_proj.weight)
@@ -785,7 +1445,20 @@ class Step5Attention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
-        if self.qkvg_wq is not None:
+        use_int8 = False
+        if self.qkvg_int8_wq is not None:
+            from vllm_hcu.ops.step5.int8_dense import graph_enabled, int8_linear
+
+            use_int8 = graph_enabled(hidden_states)
+        if use_int8:
+            qkvg = int8_linear(
+                hidden_states, self.qkvg_int8_wq, self.qkvg_int8_ws,
+                self.qkvg_weight.shape[1], self.qkvg_weight,
+            )
+            nqkv = self.q_size + 2 * self.kv_size
+            qkv = qkvg[..., :nqkv]
+            extra_dims = qkvg[..., nqkv : nqkv + self.num_heads]
+        elif self.qkvg_wq is not None:
             from vllm_hcu.ops.step5.fp8_dense import fp8_linear
 
             # N is padded; slice instead of split.
@@ -795,9 +1468,9 @@ class Step5Attention(nn.Module):
             extra_dims = qkvg[..., nqkv : nqkv + self.num_heads]
         elif self.qkvg_weight is not None:
             qkvg = torch.matmul(hidden_states, self.qkvg_weight)
-            qkv, extra_dims = qkvg.split(
-                [self.q_size + 2 * self.kv_size, self.num_heads], dim=-1
-            )
+            nqkv = self.q_size + 2 * self.kv_size
+            qkv = qkvg[..., :nqkv]
+            extra_dims = qkvg[..., nqkv : nqkv + self.num_heads]
         else:
             qkv, _ = self.qkv_proj(hidden_states)
             extra_dims = None
@@ -820,11 +1493,20 @@ class Step5Attention(nn.Module):
         k_by_head = self.k_norm(k_by_head.contiguous())
         k = k_by_head.view(k.shape)
         if self.use_rope:
-            q, k = self.rotary_emb(positions, q, k)
+            if self._step5_pcp:
+                # The gfx936 image's in-place HIP op can leave Q and K unchanged.
+                q, k = self.rotary_emb.forward_native(positions, q, k)
+            else:
+                q, k = self.rotary_emb(positions, q, k)
         if self.indexer is not None:
             # Publishes layer.attn.step4_sparse_plan, which the DSA backend
-            # reads. It needs hidden_states, which Attention.forward never sees.
-            self.indexer.forward(hidden_states, positions)
+            # reads. It needs hidden_states, which Attention.forward never sees
+            # (or, with QKV_INDEXER, its projection's columns of qkvg).
+            if self.indexer.pre_projected:
+                idx = qkvg[..., self.idx_off : self.idx_off + self.idx_n]
+                self.indexer.forward(idx, positions)
+            else:
+                self.indexer.forward(hidden_states, positions)
         attn_output = self.attn(q, k, v)
         return self._gate_o_proj(attn_output, extra_dims, hidden_states)
 
@@ -861,6 +1543,29 @@ def _step5_moe_reduce_policy(tp_size: int, dp_size: int) -> tuple[bool, bool]:
     """Return combined-reduce and per-path-reduce settings for Step5 MoE."""
     fuse_all_reduce = tp_size > 1 and dp_size == 1
     return fuse_all_reduce, not fuse_all_reduce
+
+
+class Step5PcpMoERunner(MoERunner):
+    """Let vLLM's AgRs manager exchange PCP-sharded tokens for local experts."""
+
+    @property
+    def do_naive_dispatch_combine(self) -> bool:
+        # vLLM 0.33 tests DP/SP here, but TP1/DP1 Step5 also shards experts
+        # across PCP. With use_all2all_kernels set, the fallback PCP gather
+        # and reduce-scatter are disabled. Keep internal MoE kernels in charge
+        # of their own collectives and shared experts on their original rows.
+        if super().do_naive_dispatch_combine:
+            return True
+        parallel = self.moe_config.moe_parallel_config
+        return (
+            parallel.pcp_size > 1
+            and parallel.tp_size == parallel.dp_size == 1
+            and parallel.use_ep
+            and parallel.ep_size == parallel.pcp_size
+            and parallel.all2all_backend == "allgather_reducescatter"
+            and parallel.use_all2all_kernels
+            and not self._quant_method.supports_internal_mk
+        )
 
 
 class FusedMoEBlock(nn.Module):
@@ -954,8 +1659,13 @@ class FusedMoEBlock(nn.Module):
         self.fuse_all_reduce, reduce_results = _step5_moe_reduce_policy(
             self.tp_size, get_dp_group().world_size
         )
+        # Match the 0.33 Step5 model. AgRs and DeepEP LL let MoERunner
+        # own dispatch and TP reduction, including the shared expert.
         self.effective_sequence_parallel = (
-            vllm_config.compilation_config.pass_config.enable_sp and self.tp_size > 1
+            parallel_config.pipeline_parallel_size == 1
+            and parallel_config.enable_expert_parallel
+            and self.tp_size > 1
+            and vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe"
         )
         # Outside SP, FusedMoE owns the shared expert (as 0.21's step4.py did): the
         # runner adds shared + routed before its single TP all-reduce -- under DP>1
@@ -970,12 +1680,13 @@ class FusedMoEBlock(nn.Module):
             intermediate_size=config.share_expert_dim,
             hidden_act="silu",
             reduce_results=False if self.fold_shared_expert else reduce_results,
-            # The shared expert is bf16 in both checkpoints. Do not rely on the
-            # ignore list: hf_to_vllm_mapper renames it to ".moe.share_expert.",
-            # which the channel checkpoint's regex ("layers.N.share_expert.")
-            # does not match, so it would be built as fp8 and the bf16 weights
-            # cast into it with no scale.
-            quant_config=None,
+            # The shared expert is bf16 in both fp8 checkpoints and INT8 W8A8 in
+            # the mixed one. Do not rely on the ignore list either way:
+            # hf_to_vllm_mapper renames it to ".moe.share_expert.", which the
+            # channel checkpoint's regex ("layers.N.share_expert.") does not
+            # match, so it would be built as fp8 and the bf16 weights cast into
+            # it with no scale. MIXED_DENSE_INT8 opts in explicitly instead.
+            quant_config=_dense_quant_config(vllm_config),
             prefix=f"{prefix}.share_expert",
         )
         if (
@@ -990,7 +1701,14 @@ class FusedMoEBlock(nn.Module):
             router_bias=self.router_bias,
             routed_scaling_factor=config.moe_router_scaling_factor,
         )
+        from vllm_hcu.v1.step5_pcp_config import is_step5_pcp
+
+        use_pcp_agrs = (
+            is_step5_pcp(vllm_config)
+            and parallel_config.all2all_backend == "allgather_reducescatter"
+        )
         self.experts = FusedMoEFactory(
+            runner_cls=Step5PcpMoERunner if use_pcp_agrs else None,
             gate=self.gate,
             num_experts=config.moe_num_experts,
             top_k=config.moe_top_k,
@@ -1012,6 +1730,16 @@ class FusedMoEBlock(nn.Module):
             custom_routing_function=custom_routing_function,
         )
 
+    @property
+    def routed_experts(self):
+        """Expose the normal RoutedExperts owner to static EPLB loading."""
+        return self.experts.routed_experts
+
+    @property
+    def eplb_state(self):
+        """Use the same layer state as the normal MoERunner router."""
+        return self.experts.eplb_state
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1028,7 +1756,9 @@ class FusedMoEBlock(nn.Module):
         shared_output = (
             None if self.fold_shared_expert else self.share_expert(hidden_states)
         )
-        if self.experts.is_internal_router:
+        # MRV2's MoERunner computes logits itself whenever it owns the gate.
+        # This keeps the shared-expert overlap and avoids evaluating it twice.
+        if self.experts.gate is not None:
             routed_output = self.experts(
                 hidden_states=hidden_states, router_logits=hidden_states
             )
@@ -1060,6 +1790,9 @@ class Step5DecoderLayer(nn.Module):
         layer_idx = extract_layer_index(prefix)
         self.layer_idx = layer_idx
         cache_config = vllm_config.cache_config
+        # INT8 W8A8 for attention and the dense MLP in the mixed checkpoint;
+        # None (bf16) everywhere else.
+        dense_quant_config = _dense_quant_config(vllm_config)
         self.fp32_residual_connection = getattr(
             config, "fp32_residual_connection", False
         )
@@ -1105,6 +1838,7 @@ class Step5DecoderLayer(nn.Module):
             qkv_bias=getattr(config, "attention_bias", False),
             head_dim=head_dim if head_dim else getattr(config, "head_dim", None),
             cache_config=cache_config,
+            quant_config=dense_quant_config,
             rope_scaling=getattr(config, "rope_scaling", None),
             sliding_window=getattr(config, "sliding_window", None),
             use_head_wise_attn_gate=getattr(config, "use_head_wise_attn_gate", False),
@@ -1145,17 +1879,20 @@ class Step5DecoderLayer(nn.Module):
                 hidden_size=config.hidden_size,
                 intermediate_size=config.intermediate_size,
                 hidden_act="silu",
-                quant_config=None,
+                quant_config=dense_quant_config,
                 reduce_results=True,
                 prefix=f"{prefix}.mlp",
             )
+            if INT8_DENSE:
+                _use_int8(self.mlp.gate_up_proj, self.mlp.down_proj)
             if FP8_DENSE:
                 _use_fp8(self.mlp.gate_up_proj, self.mlp.down_proj)
+        pcp_residual = self.fp32_residual_connection and self.self_attn._step5_pcp
         self.input_layernorm = _fp32_gemma_rms_norm(
-            config.hidden_size, config.rms_norm_eps
+            config.hidden_size, config.rms_norm_eps, pcp_residual=pcp_residual
         )
         self.post_attention_layernorm = _fp32_gemma_rms_norm(
-            config.hidden_size, config.rms_norm_eps
+            config.hidden_size, config.rms_norm_eps, pcp_residual=pcp_residual
         )
         self.prefix = prefix
 
@@ -1261,7 +1998,13 @@ class Step5Model(nn.Module):
                 # max_num_seqs would do; the slack absorbs rows left behind by
                 # requests that finished mid-region, which are only reclaimed
                 # least-recently-touched.
-                max_pending=2 * vllm_config.scheduler_config.max_num_seqs + 16,
+                # Step5 P/D retains the final region of every finished
+                # prefill until the connector's capture() runs on a later
+                # engine step.  At bs32 the old 2x+16 sizing (80 rows)
+                # filled exactly and capture recycled the row it still
+                # needed; 4x+32 leaves room for pending-in/out plus the
+                # retained tails.
+                max_pending=4 * vllm_config.scheduler_config.max_num_seqs + 32,
                 dtype=self.compute_dtype,
                 # Capture bounds: the decode schedule lives in [max_num_reqs]
                 # buffers at a score width covering max_model_len, so that both
@@ -1277,6 +2020,10 @@ class Step5Model(nn.Module):
                     else 0
                 ),
             )
+            from vllm_hcu.v1.step5_pcp_memory import compact_dsa_layers, indexer_rope_limit
+
+            self.dsa_state._step5_pcp_rope_cache_limit = indexer_rope_limit(vllm_config)
+            self.dsa_state._step5_pcp_compact_layers = compact_dsa_layers(vllm_config)
             logger.info(
                 "step5: DSA enabled on %d of %d layers (%d...%d)",
                 len(sparse_layers),
@@ -1310,8 +2057,21 @@ class Step5Model(nn.Module):
         else:
             self.norm = PPMissingLayer()
 
-        self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
-            ["hidden_states"], config.hidden_size
+    def make_empty_intermediate_tensors(
+        self, batch_size: int, dtype: torch.dtype, device: torch.device
+    ) -> IntermediateTensors:
+        # vLLM's V2 runner passes model_config.dtype here and copies received
+        # PP activations into this buffer. Step5 carries its residual in FP32
+        # across layers, including the PP boundary; a BF16 buffer would silently
+        # round it before the next stage converts it back to FP32.
+        return IntermediateTensors(
+            {
+                "hidden_states": torch.zeros(
+                    (batch_size, self.config.hidden_size),
+                    dtype=torch.float32 if self.fp32_residual_connection else dtype,
+                    device=device,
+                )
+            }
         )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
@@ -1409,8 +2169,17 @@ class Step5Model(nn.Module):
         )
 
         disable_moe_stacked_params = [data[1] for data in expert_params_mapping]
+        if EXPERT_PLACEMENT:
+            if get_pp_group().world_size != 1:
+                raise ValueError("Step5 expert placement requires PP=1")
+            weights = _place_experts(
+                weights,
+                [i for i, layer in enumerate(self.layers) if layer.use_moe],
+            )
         if FP8_BF16_MOE:
             weights = _quantize_bf16_experts(weights)
+        if LAZY_FP8_ATTN:
+            weights = _quantize_attention_as_loaded(self.layers, weights)
 
         for name, loaded_weight in weights:
             if name.startswith("model."):
@@ -1442,6 +2211,8 @@ class Step5Model(nn.Module):
                 continue
 
             if ".moe.experts." in local_name:
+                if local_name.endswith(".weight_shape"):
+                    continue
                 is_expert_weight = False
                 for mapping in per_expert_mapping:
                     param_name, weight_name, expert_id, shard_id = mapping
@@ -1499,6 +2270,8 @@ class Step5Model(nn.Module):
                     continue
                 param = params_dict[replaced_name]
                 weight_loader = param.weight_loader
+                if MIXED_DENSE_INT8:
+                    _check_dense_int8_dtype(replaced_name, param, loaded_weight)
                 weight_loader(param, loaded_weight, shard_id)
                 loaded_params.add(replaced_name)
                 break
@@ -1538,6 +2311,20 @@ class Step5Model(nn.Module):
                         logger.warning_once("ignore expert_bias")
                         continue
                     if local_name not in params_dict:
+                        if (
+                            MIXED_DENSE_INT8
+                            and not MIXED_DENSE_DEQUANT
+                            and local_name.endswith(_QUANT_TENSOR_SUFFIXES)
+                        ):
+                            raise ValueError(
+                                "step5: no parameter for quantization tensor "
+                                f"{local_name}; that layer was built "
+                                "unquantized, so its INT8 weights would load "
+                                "with no scale. Check that the checkpoint's "
+                                "config_groups target this module (note that "
+                                "hf_to_vllm_mapper renames '.share_expert.' to "
+                                "'.moe.share_expert.')."
+                            )
                         logger.warning_once(
                             "step5: no parameter for checkpoint tensor %s", local_name
                         )
@@ -1546,6 +2333,8 @@ class Step5Model(nn.Module):
                     weight_loader = getattr(
                         param, "weight_loader", default_weight_loader
                     )
+                    if MIXED_DENSE_INT8:
+                        _check_dense_int8_dtype(local_name, param, loaded_weight)
                     weight_loader(param, loaded_weight)
                     loaded_params.add(local_name)
 
@@ -1577,13 +2366,34 @@ class Step5ForCausalLM(nn.Module, SupportsPP, MixtureOfExperts):
         self.model = Step5Model(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
+        _configure_pd_int8(self.model, vllm_config)
         if get_pp_group().is_last_rank:
             self.lm_head = ParallelLMHead(
                 config.vocab_size,
                 config.hidden_size,
-                quant_config=None,  # lm_head is bf16 in the checkpoint.
+                # bf16 in the fp8 checkpoints, and INT8 weights from the mixed
+                # one are folded to bf16 at load time (_fold_int8_lm_head), so
+                # the head never needs a quantized storage class -- unless
+                # LM_HEAD_INT8_SKINNY asks for one, which swaps the parameters
+                # here and leaves the INT8 tensors to the loader unmodified.
+                quant_config=None,
                 prefix=maybe_prefix(prefix, "lm_head"),
             )
+            if LM_HEAD_INT8_SKINNY and MIXED_DENSE_INT8:
+                from vllm_hcu.model_executor.layers import skinny_lm_head_int8
+
+                if skinny_lm_head_int8.install_int8_storage(self.lm_head):
+                    logger.info_once(
+                        "step5: lm_head keeps its INT8 weights, running the "
+                        "INT8 skinny GEMM for M <= %d",
+                        skinny_lm_head_int8.MAX_M,
+                    )
+                else:
+                    logger.warning_once(
+                        "step5: VLLM_STEP5_LM_HEAD_INT8_SKINNY is set but the "
+                        "head storage could not be switched to INT8; folding "
+                        "it to bf16 instead"
+                    )
             self.logits_processor = LogitsProcessor(config.vocab_size)
             self.logits_processor._step5_skinny_lm_head = True
         else:
@@ -1627,6 +2437,14 @@ class Step5ForCausalLM(nn.Module, SupportsPP, MixtureOfExperts):
         return hidden_states
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        from vllm_hcu.model_executor.layers.quantization.ct_w4a8_step5_native_policy import (
+            native_enabled,
+        )
+        if native_enabled():
+            from vllm_hcu.model_executor.layers.quantization.ct_w4a8_step5_native import (
+                release_native_workspaces,
+            )
+            release_native_workspaces(hidden_states.device)
         hidden_states = self.model.norm(hidden_states)
         logits = self.logits_processor(self.lm_head, hidden_states)
         return logits
@@ -1667,6 +2485,11 @@ class Step5ForCausalLM(nn.Module, SupportsPP, MixtureOfExperts):
             layer.experts.update_expert_map()
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        if MIXED_DENSE_DEQUANT:
+            # Covers lm_head and every dense projection in one pass.
+            weights = _fold_int8_dense(weights)
+        elif MIXED_DENSE_INT8:
+            weights = _fold_int8_lm_head(weights)
         loader = AutoWeightsLoader(self)
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 

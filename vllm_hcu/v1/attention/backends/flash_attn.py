@@ -16,8 +16,8 @@ from vllm.model_executor.layers.attention import Attention
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import (
     canonicalize_singleton_dim_strides,
-    is_quantized_kv_cache,
 )
+from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionImpl,
@@ -52,6 +52,7 @@ _SWA_DECODE_ENABLED = henvs.optional_custom_op_enabled(
 if _SWA_DECODE_ENABLED:
     # Import during backend initialization so Triton provider setup happens
     # before tracing/capture, while master-off never imports the provider.
+    from vllm_hcu.v1.attention.backends.swa_prefill import swa_prefill_fp8_d192
     from vllm_hcu.v1.attention.backends.swa_decode import (
         can_use_swa_decode_fp8_d192,
         swa_decode_fp8_d192,
@@ -80,8 +81,11 @@ if is_flash_attn_varlen_func_available():
         varlen_fwd_unified,
         can_use_paged_fp8_d192_fwd,
         paged_fp8_d192_fwd,
-        reshape_and_cache_flash,
     )
+    if os.environ.get("HCU_STEP5_PD") == "1":
+        from vllm._custom_ops import reshape_and_cache_flash
+    else:
+        from vllm_hcu.v1.attention.backends.fa_utils import reshape_and_cache_flash
 import vllm.envs as envs
 from vllm.config import (
     VllmConfig,
@@ -189,7 +193,7 @@ class HcuFlashAttentionBackend(AttentionBackend):
     ]
 
     @staticmethod
-    def get_supported_kernel_block_sizes() -> list[int | MultipleOf]:
+    def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int | MultipleOf]:
         mode = _get_flash_attn_mode()
         # HCU's paged varlen and CUTLASS kernels require a 64-token page.
         # This must also constrain sliding-window specs: those specs choose
@@ -322,10 +326,10 @@ class HcuFlashAttentionBackend(AttentionBackend):
     @staticmethod
     def get_fp8_dtype_for_flashattn(kv_cache_dtype: str) -> torch.dtype:
         if kv_cache_dtype in ("fp8", "fp8_e4m3"):
-            if torch.cuda.get_device_properties("cuda").gcnArchName.split(':')[0] == "gfx938":
+            if torch.cuda.get_device_properties("cuda").gcnArchName.split(':')[0] in ("gfx936", "gfx938"):
                 return torch.float8_e4m3fn
             else:
-                raise ValueError(f"{kv_cache_dtype} only supported on nmz")
+                raise ValueError(f"{kv_cache_dtype} requires gfx936 or gfx938")
         elif kv_cache_dtype in ("fp8_e5m2"):
             return torch.float8_e5m2
         else:
@@ -378,6 +382,13 @@ class HcuFlashAttentionBackend(AttentionBackend):
         use_mm_prefix: bool,
         device_capability: DeviceCapability,
     ) -> str | None:
+        if (
+            kv_cache_dtype in ("fp8", "fp8_e4m3")
+            and torch.cuda.get_device_properties("cuda").gcnArchName.split(":")[0] == "gfx936"
+            and (head_size != 192 or dtype != torch.bfloat16
+                 or block_size not in (None, 64, 128) or has_sink or use_mla)
+        ):
+            return "gfx936 E4M3 requires BF16 D192 SWA, page64/128, no sinks/MLA"
         if has_sink and device_capability < DeviceCapability(9, 0):
             return "sink not supported on compute capability < 9.0"
         if use_mm_prefix:
@@ -953,12 +964,37 @@ class FlashAttentionImpl(AttentionImpl):
         # The upstream query quantizer emits the platform E4M3 dtype. The
         # vendor E5M2 KV reader requires compute-dtype queries instead of
         # this mixed FP8 pair; keep native E5M2 K/V storage unchanged.
+        self._gfx936_fp8_swa = (
+            self.kv_cache_dtype in ("fp8", "fp8_e4m3")
+            and torch.cuda.get_device_properties("cuda").gcnArchName.split(":")[0] == "gfx936"
+        )
+        vllm_config = get_current_vllm_config_or_none()
+        from vllm_hcu.v1.step5_pcp_config import is_step5_pcp
+
+        self._step5_pcp = bool(
+            vllm_config is not None and is_step5_pcp(vllm_config)
+        )
+        if self._gfx936_fp8_swa and not (
+            _SWA_DECODE_ENABLED and henvs.VLLM_HCU_USE_CUSTOM_OPS
+            and head_size == 192 and self.sliding_window[0] >= 0
+            and attn_type == AttentionType.DECODER and alibi_slopes is None
+            and logits_soft_cap == 0 and sinks is None
+            and num_heads % num_kv_heads == 0
+            and self.num_queries_per_kv == 16
+            and self.dcp_world_size == 1
+            and (self.pcp_world_size == 1 or self._step5_pcp)
+        ):
+            raise NotImplementedError(
+                "gfx936 E4M3 supports only D192 GQA16 causal SWA, no sinks/ALiBi/softcap, "
+                "DCP1 and PCP1 (or the opt-in Step5 PCP path), "
+                "native custom ops and SWA decode enabled"
+            )
         self.supports_quant_query_input = (
-            self.kv_cache_dtype != "fp8_e5m2"
+            not self._gfx936_fp8_swa
+            and self.kv_cache_dtype != "fp8_e5m2"
             and flash_attn_supports_quant_query_input()
         )
 
-        vllm_config = get_current_vllm_config_or_none()
         dcp_a2a = (
             vllm_config is not None
             and vllm_config.parallel_config.decode_context_parallel_size > 1
@@ -1079,6 +1115,60 @@ class FlashAttentionImpl(AttentionImpl):
             )
             key_cache = key_cache.view(dtype)
             value_cache = value_cache.view(dtype)
+
+        if self._gfx936_fp8_swa:
+            window = _get_native_sliding_window(
+                attn_metadata.sliding_window, self.sliding_window, attn_metadata.causal
+            )
+            if not (
+                attn_metadata.causal is True and not attn_metadata.use_cascade
+                and window is not None and window[0] >= 0 and window[1] == 0
+                and query.dtype == output.dtype == torch.bfloat16
+                and key_cache.shape[1] in (64, 128)
+                and layer._k_scale_float == layer._v_scale_float == 1.0
+            ):
+                raise NotImplementedError(
+                    "gfx936 E4M3 requires BF16 causal SWA, page64/128, unit KV scales, "
+                    "and no cascade attention"
+                )
+            if getattr(self, "_step5_pcp", False):
+                from vllm_hcu.model_executor.layers.attention.pcp import (
+                    in_replicated_mtp_batch,
+                )
+                from vllm_hcu.v1.attention.step5_swa_pcp import (
+                    forward_step5_swa_pcp,
+                )
+                from vllm_hcu.v1.step5_pcp import get_step5_pcp_metadata
+
+                context = get_step5_pcp_metadata(attn_metadata)
+                if context is not None:
+                    logger.info_once(
+                        "[STEP5 PCP SWA] local Q, replicated full E4M3 KV, "
+                        "absolute-position virtual rows; no LSE combine",
+                        scope="local",
+                    )
+                    return forward_step5_swa_pcp(
+                        query, key_cache, value_cache, output,
+                        attn_metadata, context,
+                        softmax_scale=self.scale,
+                        window_left=window[0],
+                        decode_kernel=swa_decode_fp8_d192,
+                        prefill_kernel=swa_prefill_fp8_d192,
+                    )
+                if not in_replicated_mtp_batch():
+                    raise RuntimeError("Step5 PCP SWA target metadata is missing")
+            args = (
+                query[:num_actual_tokens], key_cache, value_cache,
+                output[:num_actual_tokens], attn_metadata.query_start_loc,
+                attn_metadata.seq_lens, attn_metadata.block_table,
+            )
+            if attn_metadata.max_query_len <= 4:
+                logger.info_once("[HCU FLASH_ATTN PATH] gfx936 E4M3 SWA decode (BF16 compute)", scope="local")
+                swa_decode_fp8_d192(*args, self.scale, window[0])
+            else:
+                logger.info_once("[HCU FLASH_ATTN PATH] gfx936 E4M3 SWA prefill (BF16 compute)", scope="local")
+                swa_prefill_fp8_d192(*args, attn_metadata.max_query_len, self.scale, window[0])
+            return output
 
         if not attn_metadata.use_cascade:
             cu_seqlens_q = attn_metadata.query_start_loc
@@ -1401,6 +1491,11 @@ class FlashAttentionImpl(AttentionImpl):
         writes sigmoid(gate)-scaled, per-token fp8 output (xq, xs) instead of
         the bf16 attention output. Only where forward() would take the
         swa_decode_fp8_d192 path; returns False otherwise (nothing written)."""
+        if getattr(self, "_step5_pcp", False):
+            # Keep all PCP target calls on the local-Q/full-cache path above,
+            # including its explicit padding ownership. The model applies its
+            # ordinary gate/quant epilogue after receiving BF16 attention.
+            return False
         if (
             attn_metadata.use_cascade
             or self.dcp_world_size > 1
@@ -1481,7 +1576,26 @@ class FlashAttentionImpl(AttentionImpl):
         # No TMA kernel is invoked here, so stride canonicalization is not needed.
         key_cache, value_cache = _split_kv_cache(kv_cache, key.shape[-1])
 
-        if (
+        step5_pcp = getattr(self, "_step5_pcp", False)
+        if step5_pcp:
+            from vllm_hcu.model_executor.layers.attention.pcp import (
+                in_replicated_mtp_batch,
+            )
+            from vllm_hcu.v1.attention.step5_swa_pcp import (
+                gather_step5_swa_cache_inputs,
+            )
+            from vllm_hcu.v1.step5_pcp import get_step5_pcp_metadata
+
+            context = get_step5_pcp_metadata(
+                layer_name=getattr(layer, "layer_name", None)
+            )
+            if context is not None:
+                key, value, slot_mapping = gather_step5_swa_cache_inputs(
+                    key, value, context
+                )
+            elif not in_replicated_mtp_batch():
+                raise RuntimeError("Step5 PCP SWA cache-write metadata is missing")
+        elif (
             getattr(self, "use_pcp", False)
             and slot_mapping.shape[0] > key.shape[0]
         ):
@@ -1501,7 +1615,15 @@ class FlashAttentionImpl(AttentionImpl):
         # and value[:num_actual_tokens] because the reshape_and_cache_flash
         # op uses the slot_mapping's shape to determine the number of
         # actual tokens.
-        reshape_and_cache_flash(
+        cache_writer = reshape_and_cache_flash
+        if step5_pcp and self._gfx936_fp8_swa:
+            # The stock cache op in this image leaves FP8 D192 pages untouched.
+            from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
+                triton_reshape_and_cache_flash,
+            )
+
+            cache_writer = triton_reshape_and_cache_flash
+        cache_writer(
             key,
             value,
             key_cache,

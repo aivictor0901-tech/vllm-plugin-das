@@ -30,7 +30,7 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.sequence import IntermediateTensors
 
-from .step5_text import Step5DecoderLayer
+from .step5_text import Step5DecoderLayer, _configure_pd_int8
 
 logger = init_logger("vllm.step5.step5_mtp")
 
@@ -101,6 +101,9 @@ class Step5MultiTokenPredictorLayer(nn.Module):
         prefix: str,
     ) -> None:
         super().__init__()
+        from vllm_hcu.v1.step5_pcp_mtp_quant import step5_pcp_mtp_quant_config
+
+        vllm_config = step5_pcp_mtp_quant_config(vllm_config, prefix)
         config = _get_mtp_config(vllm_config)
         self.compute_dtype = vllm_config.model_config.dtype
         self.fp32_residual_connection = getattr(
@@ -212,6 +215,14 @@ class Step5MultiTokenPredictor(nn.Module):
         hidden_states: torch.Tensor,
         spec_step_idx: int = 0,
     ) -> torch.Tensor:
+        from vllm_hcu.model_executor.layers.quantization.ct_w4a8_step5_native_policy import (
+            native_enabled,
+        )
+        if native_enabled():
+            from vllm_hcu.model_executor.layers.quantization.ct_w4a8_step5_native import (
+                release_native_workspaces,
+            )
+            release_native_workspaces(hidden_states.device)
         shared_head = self._layer(spec_step_idx).shared_head
         return self.logits_processor(shared_head.head, shared_head(hidden_states))
 
@@ -220,6 +231,14 @@ class Step5MultiTokenPredictor(nn.Module):
         hidden_states: torch.Tensor,
         spec_step_idx: int = 0,
     ) -> torch.Tensor:
+        from vllm_hcu.model_executor.layers.quantization.ct_w4a8_step5_native_policy import (
+            native_enabled,
+        )
+        if native_enabled():
+            from vllm_hcu.model_executor.layers.quantization.ct_w4a8_step5_native import (
+                release_native_workspaces,
+            )
+            release_native_workspaces(hidden_states.device)
         shared_head = self._layer(spec_step_idx).shared_head
         return self.logits_processor.get_top_tokens(
             shared_head.head,
@@ -242,11 +261,15 @@ class Step5MTP(nn.Module, MixtureOfExperts):
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
+        from vllm_hcu.v1.step5_pcp_config import is_step5_pcp
+
+        self._step5_pcp_quant_guard = is_step5_pcp(vllm_config)
         self.config = _get_mtp_config(vllm_config)
         self.vllm_config = vllm_config
         self.model = Step5MultiTokenPredictor(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
+        _configure_pd_int8(self.model, vllm_config)
         # Initialize MoE metadata (simplified for vLLM 0.28)
         self.num_moe_layers = 0
         self.num_expert_groups = 1
@@ -332,6 +355,10 @@ class Step5MTP(nn.Module, MixtureOfExperts):
                     continue
 
                 param = params_dict[name]
+                if getattr(self, "_step5_pcp_quant_guard", False) and name.endswith(".weight"):
+                    from vllm_hcu.models.step5_text import _check_dense_int8_dtype
+
+                    _check_dense_int8_dtype(name, param, loaded_weight)
                 weight_loader = param.weight_loader
                 weight_loader(param, loaded_weight, shard_id)
                 break
@@ -349,11 +376,19 @@ class Step5MTP(nn.Module, MixtureOfExperts):
                 if "embed_tokens" in name:
                     name = "model.embed_tokens.weight"
                 if name not in params_dict:
+                    if getattr(self, "_step5_pcp_quant_guard", False) and name.endswith((".weight_scale", ".weight_scale_inv")):
+                        raise ValueError(
+                            f"Step5 PCP MTP checkpoint scale has no parameter: {name}"
+                        )
                     logger.warning_once(
                         "Skipping unexpected MTP checkpoint weight: %s", name
                     )
                     continue
                 param = params_dict[name]
+                if getattr(self, "_step5_pcp_quant_guard", False) and name.endswith(".weight"):
+                    from vllm_hcu.models.step5_text import _check_dense_int8_dtype
+
+                    _check_dense_int8_dtype(name, param, loaded_weight)
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 weight_loader(param, loaded_weight)
             loaded_params.add(name)

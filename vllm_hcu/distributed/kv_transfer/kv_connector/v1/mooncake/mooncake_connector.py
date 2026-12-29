@@ -4,6 +4,7 @@
 # Modified by Hygon Information Technology Co., Ltd., 2026.
 import asyncio
 import logging
+import os
 import re
 import threading
 import time
@@ -62,13 +63,14 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     FullAttentionSpec,
-    KpoolTailSpec,
     KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
     SlidingWindowMLASpec,
     SlidingWindowSpec,
 )
+from vllm.v1 import kv_cache_interface
+
 from vllm.v1.request import RequestStatus
 from vllm.v1.worker.block_table import BlockTable
 from vllm.v1.worker.utils import select_common_block_size
@@ -460,6 +462,10 @@ def _expand_transfer_regions(
     return regions
 
 
+_XFERDBG_COUNT = 0
+_XFERDBG_WANT = ("layers.3.self_attn.attn", "step5_summary_v1")
+
+
 def _compute_sender_transfer_plan(
     transfer_topo: TransferTopology,
     remote_tp_rank: int,
@@ -467,8 +473,14 @@ def _compute_sender_transfer_plan(
     local_kv_block_len: int,
     remote_kv_block_len: int,
     producer_cache_replicated: bool,
+    is_replicated_region: bool = False,
 ) -> tuple[bool, int, int, int]:
     """Plan one producer-rank to one consumer-rank copy for heterogeneous TP."""
+    if is_replicated_region:
+        # Identical payload on every producer TP rank: every consumer rank
+        # takes the whole region, exactly like a replicated producer cache.
+        return True, 0, 0, local_kv_block_len
+
     tp_ratio = transfer_topo.tp_ratio(remote_tp_size)
 
     if tp_ratio == 1:
@@ -518,12 +530,17 @@ def _validate_asymmetric_region_lengths(
     transfer_topo: TransferTopology,
     remote_tp_size: int,
     producer_cache_replicated: bool,
+    replicated_regions: frozenset[str] | set[str] = frozenset(),
 ) -> str | None:
     """Validate transfer-region metadata for a fixed producer/consumer pair.
 
     This checks registered KV regions, not per-request block counts. A region
     corresponds to one registered KV tensor, or one K/V half after expansion
     for layouts that store K and V together.
+
+    ``replicated_regions`` names regions whose payload is identical on every
+    producer TP rank (Step5 DSA summaries). They are copied whole rather than
+    sliced by tp_ratio, so their lengths must simply be equal.
     """
     if len(local_regions) != len(remote_regions):
         return (
@@ -547,6 +564,15 @@ def _validate_asymmetric_region_lengths(
     for idx, (local_region, remote_region) in enumerate(
         zip(local_regions, remote_regions)
     ):
+        if local_region.layer_name in replicated_regions:
+            if local_region.kv_block_len != remote_region.kv_block_len:
+                return (
+                    "Step5 replicated KV region length mismatch at region "
+                    f"{idx} ({local_region.layer_name}): "
+                    f"local={local_region.kv_block_len}, "
+                    f"remote={remote_region.kv_block_len}."
+                )
+            continue
         if tp_ratio == 1:
             if local_region.kv_block_len != remote_region.kv_block_len:
                 return (
@@ -775,11 +801,120 @@ def _validate_phase1_kv_cache_config(
         )
 
 
+def _step5_exclude_mtp_kv_groups(
+    kv_cache_config: "KVCacheConfig", vllm_config: VllmConfig
+) -> None:
+    """Keep Step5 MTP draft KV local to D during PD transfer.
+
+    D runs the MTP draft layers while P does not.  Those extra KV groups are
+    allocated before/among the target groups, so enumerating raw groups gives
+    P and D different group indices for the same target layer.  Mark groups
+    that contain only next-token-prediction layers as non-transferable; then
+    KVCacheConfig exposes compact transfer-group indices and block-id
+    selection that are identical on both sides.
+    """
+    model_config = getattr(vllm_config, "model_config", None)
+    hf_config = getattr(model_config, "hf_config", None)
+    if hf_config is None:
+        return
+    text_config = getattr(hf_config, "text_config", hf_config)
+    num_main_layers = getattr(text_config, "num_hidden_layers", None)
+    num_draft_layers = getattr(text_config, "num_nextn_predict_layers", 0) or 0
+    if not num_main_layers or not num_draft_layers:
+        return
+    num_main_layers = int(num_main_layers)
+
+    draft_groups: list[int] = []
+    for group_index, group in enumerate(kv_cache_config.kv_cache_groups):
+        layer_names = list(getattr(group, "layer_names", ()) or ())
+        if not layer_names:
+            continue
+        only_draft = True
+        for layer_name in layer_names:
+            try:
+                layer_index = extract_layer_index(layer_name)
+            except Exception:
+                layer_index = None
+            if layer_index is None or layer_index < num_main_layers:
+                only_draft = False
+                break
+        if only_draft:
+            group.enable_kv_transfer = False
+            draft_groups.append(group_index)
+
+    if not draft_groups:
+        return
+    # These are cached_property values; drop any result computed before the
+    # transferability flags were set.
+    for attr in (
+        "transfer_group_ids",
+        "transfer_groups",
+        "transfer_group_index_by_layer",
+    ):
+        kv_cache_config.__dict__.pop(attr, None)
+    logger.info(
+        "Step5 PD: MTP KV groups %s are local-only (main_layers=%d, "
+        "draft_layers=%d); transfer groups=%s.",
+        draft_groups,
+        num_main_layers,
+        int(num_draft_layers),
+        list(kv_cache_config.transfer_group_ids),
+    )
+
+
 def _get_tensor_dense_flag(tensor: torch.Tensor) -> bool | None:
     is_dense = getattr(tensor, "is_non_overlapping_and_dense", None)
     if callable(is_dense):
         return bool(is_dense())
     return None
+
+
+def _hcu_flash_registration_views(
+    layer_name: str,
+    cache: torch.Tensor,
+    spec: KVCacheSpec,
+    physical_blocks_per_logical_block: int,
+    layout: str | None = None,
+) -> list[tuple[str, torch.Tensor]]:
+    """Expose HCU [B, 2, N, H, C] pages as separate zero-copy K/V regions.
+
+    The attention tensor stays unchanged. LBHNC gives each K/V plane
+    contiguous [H, N, C] contents, preserving head-wise TP transfer offsets.
+    Explicit component names prevent matching these planes with fused v0.28
+    [B, H, N, 2*C] pages on an incompatible peer.
+    """
+    if not isinstance(cache, torch.Tensor) or cache.ndim != 5:
+        return [(layer_name, cache)]
+    ratio = physical_blocks_per_logical_block
+    if (
+        not isinstance(spec, (FullAttentionSpec, SlidingWindowSpec))
+        or isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec))
+        or ratio <= 0
+        or spec.block_size % ratio
+    ):
+        raise ValueError(f"Unsupported HCU Flash KV page spec for {layer_name}.")
+    expected = (2, spec.block_size // ratio, spec.num_kv_heads, spec.head_size)
+    if tuple(cache.shape[1:]) != expected or cache.shape[0] <= 0:
+        raise ValueError(
+            f"HCU Flash KV page tensor for {layer_name} must have shape "
+            f"[B, {expected}], got {tuple(cache.shape)}."
+        )
+    plane_elements = expected[1] * expected[2] * expected[3]
+    if cache.stride(1) != plane_elements or cache.stride(0) < 2 * plane_elements:
+        raise ValueError(f"Overlapping or scattered HCU Flash KV planes: {layer_name}.")
+    views = [
+        (f"{layer_name}.hcu_flash_{component}", cache[:, index].permute(0, 2, 1, 3))
+        for index, component in enumerate(("k", "v"))
+    ]
+    if layout != "NHD" and any(not view[0].is_contiguous() for _, view in views):
+        # Under NHD the plane keeps token-major strides; the sender gathers a
+        # single head into a dense buffer before the RDMA write, so the strided
+        # [H, N, C] view is a valid registration.
+        raise ValueError(
+            f"HCU Flash KV transfer requires contiguous [H, N, C] planes "
+            f"(LBHNC layout): {layer_name}."
+        )
+    return views
 
 
 class MooncakeXferMetadata(
@@ -798,6 +933,9 @@ class MooncakeXferMetadata(
     registered_layer_indices: list[int] = msgspec.field(default_factory=list)
     registered_group_indices: list[int] = msgspec.field(default_factory=list)
     num_blocks_per_layer: list[int] = msgspec.field(default_factory=list)
+    step5_pd_version: int = 0
+    step5_mtp_tokens: int = 0
+    step5_prompt_tokens: dict[str, int] = msgspec.field(default_factory=dict)
 
 
 class MooncakeXferResponseStatus(IntEnum):
@@ -817,6 +955,7 @@ class MooncakeXferResponse(
     ok_reqs: list[ReqId] | None = None
     err_reqs: list[ReqId] | None = None
     err_msg: str | None = None
+    step5_tails: dict[str, dict[str, bytes]] = msgspec.field(default_factory=dict)
 
 
 @dataclass
@@ -830,6 +969,7 @@ class PullReqMeta:
     expire_time: float = float("inf")
     # Designed for one D pairing to multiple P
     pull_tasks_count: int = 0
+    step5_prompt_tokens: int = 0
 
 
 @dataclass
@@ -843,6 +983,8 @@ class SendBlockMeta:
     sent: int = 0
     sending: int = 0
     ttft_send_start_logged: bool = False
+    step5_tails: dict[str, bytes] | None = None
+    step5_prompt_tokens: int = 0
 
 
 class MooncakeConnectorMetadata(KVConnectorMetadata):
@@ -852,6 +994,8 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
         self.reqs_to_recv: dict[EngineId, dict[ReqId, PullReqMeta]] = defaultdict(dict)
         self.reqs_to_send: dict[ReqId, tuple[TransferId, list[list[int]]]] = {}
         self.reqs_not_processed: set[TransferId] = set()
+        self.step5_prompt_tokens: dict[str, int] = {}
+        self.step5_tails: dict[str, dict[str, bytes]] = {}
 
     def add_new_req(
         self,
@@ -859,8 +1003,10 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
         local_block_ids: list[list[int]],
         kv_transfer_params: dict[str, Any],
         load_remote_cache: bool = True,
+        prompt_tokens: int = 0,
     ):
         transfer_id = kv_transfer_params["transfer_id"]
+        self.step5_prompt_tokens[request_id] = prompt_tokens
         if load_remote_cache:
             remote_engine_id = kv_transfer_params["remote_engine_id"]
             self.reqs_to_recv[remote_engine_id][request_id] = PullReqMeta(
@@ -869,6 +1015,7 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
                 remote_engine_id=remote_engine_id,
                 remote_bootstrap_addr=kv_transfer_params["remote_bootstrap_addr"],
                 transfer_id=transfer_id,
+                step5_prompt_tokens=prompt_tokens,
             )
         else:
             self.reqs_to_send[request_id] = (transfer_id, local_block_ids)
@@ -903,6 +1050,12 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
 
     @classmethod
     def get_required_kvcache_layout(cls, vllm_config: VllmConfig):
+        from . import step5_pd
+
+        if step5_pd.enabled(vllm_config):
+            # DSA flattens pages into token-major slots. NHD gathers the
+            # strided head slices before the TP1 -> TP4 RDMA write.
+            return "LBNHC"
         if (
             vllm_config.model_config is None
             or vllm_config.model_config.use_mla
@@ -1027,6 +1180,13 @@ class MooncakeConnectorScheduler:
     ):
         self.vllm_config = vllm_config
         self.block_size = vllm_config.cache_config.block_size
+        _step5_exclude_mtp_kv_groups(kv_cache_config, vllm_config)
+        self.kv_cache_config = kv_cache_config
+
+        from . import step5_pd
+        self.step5_pd_enabled = step5_pd.enabled(vllm_config)
+        if self.step5_pd_enabled:
+            step5_pd.validate_config(vllm_config)
 
         assert vllm_config.kv_transfer_config
         self.is_kv_producer: bool = (
@@ -1084,8 +1244,26 @@ class MooncakeConnectorScheduler:
         ]
 
     def _get_remote_prefill_token_count(self, num_prompt_tokens: int) -> int:
-        """D-side only. Returns N-1 for Mamba models since the decoder
-        always recomputes the last token and must start from h(N-1)."""
+        """D-side only. Returns the prefix of prompt tokens to load from the
+        producer; the remainder is recomputed locally.
+
+        Mamba decoders always recompute the last prompt token (its logits are
+        needed for sampling and are not transferred), so they load N-1.
+
+        step5_pd replays the whole final DSA *region* instead of a single
+        token.  When only token N-1 is replayed, its attention over the rest
+        of the current (partial) region depends on the producer-side pending
+        tail; that handoff is fragile, and losing it hides the region's
+        content from the model.  Recomputing up to ``region_size`` tokens
+        locally starts the replay exactly on a region boundary
+        (``past % region_size == 0``), so the DSA schedule buffers the region
+        itself and the transferred KV + complete-region summaries are the
+        only cross-instance state it needs.
+        """
+        if getattr(self, "step5_pd_enabled", False) and num_prompt_tokens > 1:
+            region = 8  # Step-4 DSA REGION_BLOCK_SIZE
+            past = num_prompt_tokens - 1
+            return max(past - (past % region), 1)
         if self._has_mamba and num_prompt_tokens > 1:
             return num_prompt_tokens - 1
         return num_prompt_tokens
@@ -1141,6 +1319,13 @@ class MooncakeConnectorScheduler:
             params,
         )
 
+        if (getattr(self, "step5_pd_enabled", False) and self.is_kv_producer
+                and params and params.get("do_remote_decode")
+                and request.max_tokens != 1):
+            # Only a handoff request needs this restriction: the exported
+            # DSA tail must describe the prompt, not later generated tokens.
+            raise ValueError("Step5 P must generate exactly one token before handoff.")
+
         if not params:
             return 0, False
 
@@ -1190,6 +1375,12 @@ class MooncakeConnectorScheduler:
                     else ()
                 )
                 local_block_ids = self.get_sw_clipped_blocks(unhashed_block_ids)
+                if local_block_ids:
+                    local_block_ids = list(
+                        self.kv_cache_config.select_transfer_block_ids(
+                            local_block_ids
+                        )
+                    )
                 # Get unhashed blocks to pull from remote.
                 self._reqs_need_recv[request.request_id] = (request, local_block_ids)
             else:
@@ -1223,6 +1414,7 @@ class MooncakeConnectorScheduler:
                     request_id=req_id,
                     local_block_ids=block_ids,
                     kv_transfer_params=req.kv_transfer_params,
+                    prompt_tokens=req.num_prompt_tokens if self.step5_pd_enabled else 0,
                 )
             self._reqs_need_recv.clear()
 
@@ -1234,6 +1426,7 @@ class MooncakeConnectorScheduler:
                     local_block_ids=block_ids,
                     kv_transfer_params=req.kv_transfer_params,
                     load_remote_cache=False,
+                    prompt_tokens=req.num_prompt_tokens if self.step5_pd_enabled else 0,
                 )
             self._reqs_need_send.clear()
             meta.reqs_not_processed = self._reqs_not_processed
@@ -1290,9 +1483,16 @@ class MooncakeConnectorScheduler:
         delay_free_blocks = any(len(group) > 0 for group in block_ids)
 
         if delay_free_blocks:
+            send_block_ids = self.get_sw_clipped_blocks(block_ids)
+            if send_block_ids:
+                send_block_ids = list(
+                    self.kv_cache_config.select_transfer_block_ids(
+                        send_block_ids
+                    )
+                )
             self._reqs_need_send[request.request_id] = (
                 request,
-                self.get_sw_clipped_blocks(block_ids),
+                send_block_ids,
             )
 
         return delay_free_blocks, None
@@ -1320,6 +1520,7 @@ class MooncakeConnectorWorker:
         self.model_config = vllm_config.model_config
         self.cache_config = vllm_config.cache_config
         self.kv_cache_config = kv_cache_config
+        _step5_exclude_mtp_kv_groups(kv_cache_config, vllm_config)
         self.use_mla = self.model_config.use_mla
         # Capture device BEFORE TransferEngine init — MNNVL's NVLink allocator
         # may change the current CUDA device during engine.initialize().
@@ -1507,11 +1708,9 @@ class MooncakeConnectorWorker:
                 self._layer_specs[layer_name] = specs_by_layer.get(
                     layer_name, group_spec
                 )
-        self._layer_group_indices: dict[str, int] = {
-            layer: group_index
-            for group_index, group in enumerate(kv_cache_config.kv_cache_groups)
-            for layer in group.layer_names
-        }
+        self._layer_group_indices: dict[str, int] = dict(
+            kv_cache_config.transfer_group_index_by_layer
+        )
         self.transfer_topo = TransferTopology(
             tp_rank=self.tp_rank,
             tp_size=self.tp_size,
@@ -1694,6 +1893,23 @@ class MooncakeConnectorWorker:
             await sock.send_multipart((identity, self._encoder.encode(response)))
 
         pending_reqs: dict[ReqId, SendBlockMeta] = {}
+        completed_reqs: dict[ReqId, dict] = {}
+        sent_tails = getattr(self, "_sent_transfer_tails", None)
+        if sent_tails is None:
+            sent_tails = self._sent_transfer_tails = {}
+        step5_state = getattr(self, "_step5_state", None)
+        # Heterogeneous TP (e.g. P=TP1 -> D=TP4) is handled by
+        # handshake_target_ranks() and the transfer-plan tp_ratio math, so the
+        # protocol version and MTP depth are the only fields that must agree.
+        # MTP is optional on both sides (0 = disabled); only when both sides
+        # speculate must the depths match.
+        local_mtp_tokens = getattr(self.vllm_config.speculative_config,
+                                   "num_speculative_tokens", 0) or 0
+        if (meta.step5_pd_version != (1 if step5_state else 0)
+                or (step5_state and meta.step5_mtp_tokens and local_mtp_tokens
+                    and meta.step5_mtp_tokens != local_mtp_tokens)):
+            await reject_metadata("Step5 P/D requires matching protocol versions and MTP steps.")
+            return
         if meta.remote_tp_size <= 0 or not 0 <= meta.remote_tp_rank < meta.remote_tp_size:
             await reject_metadata(
                 "Mooncake remote TP size/rank is invalid: "
@@ -1760,12 +1976,20 @@ class MooncakeConnectorWorker:
             transfer_topo=self.transfer_topo,
             remote_tp_size=meta.remote_tp_size,
             producer_cache_replicated=self._producer_cache_is_replicated(),
+            replicated_regions=self._step5_replicated_regions(),
         )
         if validation_err is not None:
             await reject_metadata(validation_err)
             return
         for d_req_id, (transfer_id, _) in meta.req_blocks.items():
             if transfer_id not in self.reqs_need_send:
+                stored = sent_tails.get(transfer_id)
+                if stored is not None:
+                    # A repeated pull for an already-sent transfer: the KV is
+                    # in place, so answer success with the same tails instead
+                    # of waiting for a producer request that already finished.
+                    completed_reqs[d_req_id] = stored.get(d_req_id, {})
+                    continue
                 # This req is not enqueued in P side yet, create it here.
                 self.reqs_need_send[transfer_id] = SendBlockMeta(
                     p_req_id="",
@@ -1781,6 +2005,15 @@ class MooncakeConnectorWorker:
         ) -> tuple[ReqId, SendBlockMeta]:
             await send_meta.ready.wait()
             return d_req_id, send_meta
+
+        if not pending_reqs:
+            response = MooncakeXferResponse(
+                status=MooncakeXferResponseStatus.FINISH,
+                ok_reqs=list(completed_reqs) or None,
+                step5_tails=dict(completed_reqs) if step5_state else {},
+            )
+            await sock.send_multipart((identity, self._encoder.encode(response)))
+            return
 
         wait_tasks = [
             asyncio.create_task(wait_and_ret(d_req_id, send_meta))
@@ -1803,8 +2036,10 @@ class MooncakeConnectorWorker:
                 )
                 response = MooncakeXferResponse(
                     status=MooncakeXferResponseStatus.FINISH,
+                    ok_reqs=list(completed_reqs) or None,
                     err_reqs=list(pending_reqs),
                     err_msg="Timeout waiting for P side ready.",
+                    step5_tails=dict(completed_reqs) if step5_state else {},
                 )
                 await sock.send_multipart((identity, self._encoder.encode(response)))
                 break
@@ -1838,6 +2073,7 @@ class MooncakeConnectorWorker:
                 lengths,
                 err_reqs,
                 err_msg,
+                gather_jobs,
             ) = await self._build_transfer_params(
                 ready_reqs,
                 meta,
@@ -1845,6 +2081,16 @@ class MooncakeConnectorWorker:
                 remote_regions,
             )
             err_req_set = set(err_reqs)
+            if step5_state:
+                mismatched = [req_id for req_id, item in ready_reqs
+                              if meta.step5_prompt_tokens.get(req_id) != item.step5_prompt_tokens]
+                if mismatched:
+                    # The descriptor arrays include every ready request; do
+                    # not execute any writes if one request contract is wrong.
+                    err_reqs = [req_id for req_id, _ in ready_reqs]
+                    err_req_set = set(err_reqs)
+                    err_msg = "Step5 P/D prompt token count mismatch."
+                    src_ptrs, dst_ptrs, lengths = [], [], []
             ok_ready_reqs = [
                 (d_req_id, send_meta)
                 for d_req_id, send_meta in ready_reqs
@@ -1868,6 +2114,10 @@ class MooncakeConnectorWorker:
                     src_ptrs,
                     dst_ptrs,
                     lengths,
+                    gather_jobs
+                    if any(job is not None for job in gather_jobs)
+                    else None,
+                    int(meta.remote_tp_rank) % 4,
                 )
 
                 if ret_value != 0:
@@ -1902,11 +2152,19 @@ class MooncakeConnectorWorker:
                 ):
                     self.finished_sending_reqs.add(send_meta.p_req_id)
 
+            tails_out = {req_id: item.step5_tails for req_id, item in ok_ready_reqs}
+            for d_req_id, item in ok_ready_reqs:
+                if step5_state and item.step5_tails:
+                    sent_tails.setdefault(item.transfer_id, {})[d_req_id] = item.step5_tails
+            tails_out.update(completed_reqs)
             response = MooncakeXferResponse(
                 status=response_status,
-                ok_reqs=[d_req_id for d_req_id, _ in ok_ready_reqs] or None,
+                ok_reqs=[d_req_id for d_req_id, _ in ok_ready_reqs]
+                + list(completed_reqs)
+                or None,
                 err_reqs=err_reqs or None,
                 err_msg=err_msg,
+                step5_tails=tails_out if step5_state else {},
             )
             await sock.send_multipart((identity, self._encoder.encode(response)))
 
@@ -1962,6 +2220,16 @@ class MooncakeConnectorWorker:
         lengths = []
         err_reqs: list[ReqId] = []
         err_msg: str | None = None
+        gather_jobs: list = []
+        global _XFERDBG_COUNT
+        xferdbg = (
+            bool(os.environ.get("VLLM_STEP5_TRANSFER_DEBUG"))
+            and _XFERDBG_COUNT < 2
+        )
+        if xferdbg:
+            _XFERDBG_COUNT += 1
+        # Step5 summary regions are TP-invariant copies, not TP-sharded slices.
+        replicated_regions = self._step5_replicated_regions()
         remote_session = f"{agent_meta.remote_hostname}:{agent_meta.remote_port}"
         for d_req_id, send_meta in ready_reqs:
             _, remote_block_ids_per_group = agent_meta.req_blocks[d_req_id]
@@ -2027,8 +2295,17 @@ class MooncakeConnectorWorker:
                     has_block_error = True
                     break
                 elif n_local > n_remote:
-                    # Partial prefix cache hit: just read uncomputed blocks.
-                    local_group = local_group[-n_remote:] if n_remote > 0 else []
+                    if getattr(self, "_step5_state", None) is not None:
+                        # Step5 P/D disables prefix caching, so the surplus
+                        # block is the producer's tail block created by the
+                        # mandatory one-token handoff generation
+                        # (prompt_len % block_size == 0). The consumer only
+                        # asked for the prompt's blocks; drop the trailing
+                        # handoff block, keep the leading n_remote.
+                        local_group = local_group[:n_remote] if n_remote > 0 else []
+                    else:
+                        # Partial prefix cache hit: just read uncomputed blocks.
+                        local_group = local_group[-n_remote:] if n_remote > 0 else []
                 local_block_ids_by_group.append(local_group)
                 remote_block_ids_by_group.append(remote_group)
 
@@ -2116,6 +2393,9 @@ class MooncakeConnectorWorker:
                     remote_kv_block_len=remote_region.kv_block_len,
                     remote_tp_rank=agent_meta.remote_tp_rank,
                     remote_tp_size=agent_meta.remote_tp_size,
+                    is_replicated_region=(
+                        local_region.layer_name in replicated_regions
+                    ),
                 )
                 if not should_transfer:
                     # Replicated KV cache: only one producer rank in the TP group
@@ -2131,6 +2411,21 @@ class MooncakeConnectorWorker:
                 assert dst_region_offset + transfer_len <= remote_region.kv_block_len, (
                     "Destination transfer region exceeds remote KV block size."
                 )
+                if xferdbg and any(
+                    part in local_region.layer_name for part in _XFERDBG_WANT
+                ):
+                    logger.warning(
+                        "XFERDBG req=%s region=%s g=%d lb=%s rb=%s "
+                        "lkbl=%d rkbl=%d lblen=%d rblen=%d lba=%d rba=%d "
+                        "plan=(%s,%d,%d,%d)",
+                        d_req_id, local_region.layer_name, group_index,
+                        local_block_ids[:4], remote_block_ids[:4],
+                        local_region.kv_block_len, remote_region.kv_block_len,
+                        local_region.block_len, remote_region.block_len,
+                        local_region.base_addr, remote_region.base_addr,
+                        should_transfer, src_region_offset,
+                        dst_region_offset, transfer_len,
+                    )
                 # Collapse one contiguous block group into a single larger
                 # transfer descriptor when the per-block copy is identical.
                 can_coalesce = _can_coalesce_block_transfers(
@@ -2140,6 +2435,33 @@ class MooncakeConnectorWorker:
                     dst_region_offset=dst_region_offset,
                     transfer_len=transfer_len,
                 )
+
+                # Under the token-major (NHD) layout a single head's rows are
+                # `H * content` apart, not contiguous, so a tp_ratio slice has
+                # to be gathered into a dense buffer before the RDMA write.
+                gather_head = (
+                    getattr(self, "kv_cache_layout", None) == "NHD"
+                    and local_region.layer_name not in replicated_regions
+                    and transfer_len < local_region.kv_block_len
+                )
+                gather_tensor = None
+                gather_head_index = 0
+                if gather_head:
+                    can_coalesce = False
+                    gather_tensor = getattr(
+                        self, "_cache_tensors_by_region", {}
+                    ).get(local_region.layer_name)
+                    gather_head_index = (
+                        src_region_offset // transfer_len if transfer_len else 0
+                    )
+                    if gather_tensor is None:
+                        err_reqs.append(d_req_id)
+                        if err_msg is None:
+                            err_msg = (
+                                "NHD gather cache tensor missing for "
+                                + local_region.layer_name
+                            )
+                        continue
 
                 for group_local_block_id, group_remote_block_id in zip(
                     group_local_block_ids, group_remote_block_ids
@@ -2156,21 +2478,50 @@ class MooncakeConnectorWorker:
                             + dst_region_offset
                         )
                         lengths.append(transfer_len * len(group_local_block_id))
+                        gather_jobs.append(None)
                     else:
                         for local_block_id, remote_block_id in zip(
                             group_local_block_id, group_remote_block_id
                         ):
-                            src_ptrs.append(
-                                local_region.base_addr
-                                + local_block_id * local_region.block_len
-                                + src_region_offset
-                            )
+                            if gather_head:
+                                gather_jobs.append(
+                                    (
+                                        gather_tensor,
+                                        local_block_id,
+                                        gather_head_index,
+                                    )
+                                )
+                                src_ptrs.append(0)
+                            else:
+                                src_ptrs.append(
+                                    local_region.base_addr
+                                    + local_block_id * local_region.block_len
+                                    + src_region_offset
+                                )
+                                gather_jobs.append(None)
                             dst_ptrs.append(
                                 remote_region.base_addr
                                 + remote_block_id * remote_region.block_len
                                 + dst_region_offset
                             )
                             lengths.append(transfer_len)
+
+                if xferdbg and any(
+                    part in local_region.layer_name for part in _XFERDBG_WANT
+                ):
+                    logger.warning(
+                        "XFERDBG_PTR req=%s region=%s src=%d dst=%d len=%d "
+                        "expected_dst=%d",
+                        d_req_id, local_region.layer_name,
+                        src_ptrs[-1] if src_ptrs else -1,
+                        dst_ptrs[-1] if dst_ptrs else -1,
+                        lengths[-1] if lengths else -1,
+                        remote_region.base_addr
+                        + (group_remote_block_ids[0][0]
+                           if group_remote_block_ids else 0)
+                        * remote_region.block_len
+                        + dst_region_offset,
+                    )
 
             logger.debug(
                 "Sending kv_caches for request %s (%d blocks) to %s",
@@ -2179,7 +2530,7 @@ class MooncakeConnectorWorker:
                 remote_session,
             )
 
-        return src_ptrs, dst_ptrs, lengths, err_reqs, err_msg
+        return src_ptrs, dst_ptrs, lengths, err_reqs, err_msg, gather_jobs
 
     def _dsa_owns_layer(self, layer_index: int) -> bool:
         """Return whether this PCP producer transfers ``layer_index``."""
@@ -2194,23 +2545,294 @@ class MooncakeConnectorWorker:
         without this, NVLink transfers fail for TP ranks > 0."""
         current_platform.set_device(self.device_id)
 
+    # Long-context requests (e.g. 64K prompt tokens) expand to tens of
+    # thousands of scatter/gather descriptors.  The transfer engine rejects a
+    # single call above its internal descriptor limit (observed: ret=-1 for
+    # 24992 descriptors / 362 MB), so split one logical request into several
+    # sequential writes over disjoint ranges.
+    _MAX_SEND_DESCS = 8192
+
+    def _send_blocks_vector_gather(
+        self,
+        remote_session: str,
+        src_ptrs: list[int],
+        dst_ptrs: list[int],
+        lengths: list[int],
+        gather_jobs: list,
+        slot_index: int,
+    ) -> tuple[int, float, float, float, int, int]:
+        """NHD gather with one advanced-indexing gather per (tensor, head)."""
+        scratch = getattr(self, "_nhd_scratch", None)
+        if scratch is None:
+            return -1, 0.0, 0.0, 0.0, 0, 0
+        slot_count = 4
+        slot_bytes = int(scratch.numel()) // slot_count
+        slot_base = (slot_index % slot_count) * slot_bytes
+        scratch_ptr = int(scratch.data_ptr()) + slot_base
+        capacity = slot_bytes
+        limit = self._MAX_SEND_DESCS
+
+        gather_s = 0.0
+        sync_s = 0.0
+        transfer_s = 0.0
+        gather_count = 0
+        batch_count = 0
+
+        # Group gather descriptors by (tensor, head, payload length).  The
+        # descriptor order is irrelevant to the remote write: only each
+        # (destination address, length) pair matters.
+        group_map: dict[tuple, dict] = {}
+        group_order: list[tuple] = []
+        raw_items: list[int] = []
+        for idx, job in enumerate(gather_jobs):
+            if job is None:
+                raw_items.append(idx)
+                continue
+            tensor, block_id, head_index = job
+            key = (id(tensor), int(head_index), int(lengths[idx]))
+            group = group_map.get(key)
+            if group is None:
+                group = {
+                    "tensor": tensor,
+                    "head": int(head_index),
+                    "per": int(lengths[idx]),
+                    "indices": [],
+                }
+                group_map[key] = group
+                group_order.append(key)
+            group["indices"].append(idx)
+        group_order.sort(key=lambda key: group_map[key]["indices"][0])
+
+        # Pre-chunk each gather group so one group never exceeds the scratch
+        # slot or the per-call descriptor limit.
+        items: list[tuple] = []
+        for key in group_order:
+            group = group_map[key]
+            per = group["per"]
+            if per <= 0:
+                return -1, 0.0, 0.0, 0.0, 0, 0
+            max_per = min(capacity // per, limit)
+            if max_per <= 0:
+                return -1, 0.0, 0.0, 0.0, 0, 0
+            indices = group["indices"]
+            for offset in range(0, len(indices), max_per):
+                items.append(("gather", key, indices[offset : offset + max_per]))
+        for idx in raw_items:
+            items.append(("raw", idx, None))
+
+        index = 0
+        ret_value = 0
+        while index < len(items) and ret_value == 0:
+            batch_items: list[tuple] = []
+            batch_desc_count = 0
+            offset = 0
+            while index < len(items):
+                kind, key_or_idx, chunk = items[index]
+                if kind == "gather":
+                    n = len(chunk)
+                    item_bytes = n * group_map[key_or_idx]["per"]
+                else:
+                    n = 1
+                    item_bytes = lengths[key_or_idx]
+                if batch_items and (
+                    offset + item_bytes > capacity
+                    or batch_desc_count + n > limit
+                ):
+                    break
+                if item_bytes > capacity or n > limit:
+                    return -1, 0.0, 0.0, 0.0, 0, 0
+                batch_items.append(items[index])
+                offset += item_bytes
+                batch_desc_count += n
+                index += 1
+            if not batch_items:
+                break
+
+            batch_count += 1
+            batch_src: list[int] = []
+            batch_dst: list[int] = []
+            batch_len: list[int] = []
+            cur = 0
+            gathered = False
+            gather_t0 = time.perf_counter()
+            for kind, key_or_idx, chunk in batch_items:
+                if kind == "gather":
+                    group = group_map[key_or_idx]
+                    tensor = group["tensor"]
+                    head = group["head"]
+                    per = group["per"]
+                    n = len(chunk)
+                    block_ids = [int(gather_jobs[idx][1]) for idx in chunk]
+                    block_index = torch.tensor(
+                        block_ids, dtype=torch.long, device=tensor.device
+                    )
+                    gathered_tensor = tensor[block_index, head]
+                    flat = gathered_tensor.contiguous().reshape(-1)
+                    if flat.dtype != torch.uint8:
+                        flat = flat.view(torch.uint8)
+                    item_bytes = n * per
+                    if flat.numel() != item_bytes:
+                        logger.error(
+                            "VECTOR_GATHER size mismatch: tensor=%s head=%d "
+                            "blocks=%d per=%d got=%d expected=%d",
+                            getattr(tensor, "shape", None),
+                            head,
+                            n,
+                            per,
+                            flat.numel(),
+                            item_bytes,
+                        )
+                        return -1, 0.0, 0.0, 0.0, 0, 0
+                    scratch.narrow(0, slot_base + cur, item_bytes).copy_(flat)
+                    for j, idx in enumerate(chunk):
+                        batch_src.append(scratch_ptr + cur + j * per)
+                        batch_dst.append(dst_ptrs[idx])
+                        batch_len.append(per)
+                    cur += item_bytes
+                    gather_count += n
+                    gathered = True
+                else:
+                    idx = key_or_idx
+                    batch_src.append(src_ptrs[idx])
+                    batch_dst.append(dst_ptrs[idx])
+                    batch_len.append(lengths[idx])
+                    cur += lengths[idx]
+            gather_s += time.perf_counter() - gather_t0
+            if gathered:
+                t0 = time.perf_counter()
+                torch.cuda.synchronize(scratch.device)
+                sync_s += time.perf_counter() - t0
+            t0 = time.perf_counter()
+            ret_value = self.engine.batch_transfer_sync_write(
+                remote_session, batch_src, batch_dst, batch_len
+            )
+            transfer_s += time.perf_counter() - t0
+        return ret_value, gather_s, sync_s, transfer_s, gather_count, batch_count
+
     def _send_blocks(
         self,
         remote_session: str,
         src_ptrs: list[int],
         dst_ptrs: list[int],
         lengths: list[int],
+        gather_jobs: list | None = None,
+        slot_index: int = 0,
     ) -> int:
         start_time = time.perf_counter()
-        ret_value = self.engine.batch_transfer_sync_write(
-            remote_session, src_ptrs, dst_ptrs, lengths
-        )
+        total_descs = len(src_ptrs)
+        total_bytes = sum(lengths)
+        timing_enabled = bool(os.environ.get("VLLM_STEP5_XFER_TIMING"))
+        gather_s = 0.0
+        sync_s = 0.0
+        transfer_s = 0.0
+        gather_count = 0
+        batch_count = 0
+        limit = self._MAX_SEND_DESCS
+        ret_value = 0
+        if gather_jobs is None:
+            for offset in range(0, total_descs, limit):
+                batch_count += 1
+                t0 = time.perf_counter()
+                ret_value = self.engine.batch_transfer_sync_write(
+                    remote_session,
+                    src_ptrs[offset : offset + limit],
+                    dst_ptrs[offset : offset + limit],
+                    lengths[offset : offset + limit],
+                )
+                transfer_s += time.perf_counter() - t0
+                if ret_value != 0:
+                    break
+        elif os.environ.get("VLLM_STEP5_VECTOR_GATHER"):
+            (
+                ret_value,
+                gather_s,
+                sync_s,
+                transfer_s,
+                gather_count,
+                batch_count,
+            ) = self._send_blocks_vector_gather(
+                remote_session,
+                src_ptrs,
+                dst_ptrs,
+                lengths,
+                gather_jobs,
+                slot_index,
+            )
+        else:
+            # NHD pages keep a single head's rows strided, so each gathered
+            # descriptor is copied into a registered scratch buffer first. The
+            # scratch bounds one batch; larger requests take several batches.
+            scratch = getattr(self, "_nhd_scratch", None)
+            if scratch is None:
+                return -1
+            slot_count = 4
+            slot_bytes = int(scratch.numel()) // slot_count
+            slot_base = (slot_index % slot_count) * slot_bytes
+            scratch_ptr = int(scratch.data_ptr()) + slot_base
+            capacity = slot_bytes
+            index = 0
+            while index < total_descs and ret_value == 0:
+                batch_count += 1
+                batch_src: list[int] = []
+                batch_dst: list[int] = []
+                batch_len: list[int] = []
+                gathered = False
+                offset = 0
+                gather_t0 = time.perf_counter()
+                while (
+                    index < total_descs
+                    and len(batch_src) < limit
+                    and offset + lengths[index] <= capacity
+                ):
+                    job = gather_jobs[index]
+                    if job is not None:
+                        tensor, block_id, head_index = job
+                        piece = tensor[block_id, head_index].contiguous()
+                        piece = piece.reshape(-1).view(torch.uint8)
+                        scratch.narrow(
+                            0, slot_base + offset, lengths[index]
+                        ).copy_(piece)
+                        batch_src.append(scratch_ptr + offset)
+                        gathered = True
+                        gather_count += 1
+                    else:
+                        batch_src.append(src_ptrs[index])
+                    batch_dst.append(dst_ptrs[index])
+                    batch_len.append(lengths[index])
+                    offset += lengths[index]
+                    index += 1
+                gather_s += time.perf_counter() - gather_t0
+                if not batch_src:
+                    return -1
+                if gathered:
+                    t0 = time.perf_counter()
+                    torch.cuda.synchronize(scratch.device)
+                    sync_s += time.perf_counter() - t0
+                t0 = time.perf_counter()
+                ret_value = self.engine.batch_transfer_sync_write(
+                    remote_session, batch_src, batch_dst, batch_len
+                )
+                transfer_s += time.perf_counter() - t0
         duration = time.perf_counter() - start_time
+        if timing_enabled:
+            logger.warning(
+                "XFER_TIMING descs=%d gather_descs=%d batches=%d bytes=%d "
+                "gather_s=%.3f sync_s=%.3f transfer_s=%.3f total_s=%.3f ret=%d",
+                total_descs,
+                gather_count,
+                batch_count,
+                total_bytes,
+                gather_s,
+                sync_s,
+                transfer_s,
+                duration,
+                ret_value,
+            )
         if ret_value == 0:
             self.xfer_stats.record_transfer(
                 duration_s=duration,
-                total_bytes=sum(lengths),
-                num_descs=len(src_ptrs),
+                total_bytes=total_bytes,
+                num_descs=total_descs,
             )
             logger.debug("Sending to %s done, took %s", remote_session, duration)
         else:
@@ -2220,8 +2842,8 @@ class MooncakeConnectorWorker:
                 remote_session,
                 ret_value,
                 duration,
-                len(src_ptrs),
-                sum(lengths),
+                total_descs,
+                total_bytes,
             )
         return ret_value
 
@@ -2244,9 +2866,26 @@ class MooncakeConnectorWorker:
         self.registered_group_indices = []
         self.num_blocks_per_layer = []
 
-        for layer_name, cache in kv_caches.items():
+        from . import step5_pd
+        if step5_pd.enabled(self.vllm_config):
+            step5_pd.validate_config(self.vllm_config)
+            self._step5_state = step5_pd.Step5StateTransfer(self, kv_caches)
+            kv_caches = {**kv_caches, **self._step5_state.views}
+
+        registration_views = [
+            (source_name, region_name, view)
+            for source_name, cache in kv_caches.items()
+            if source_name in self._layer_specs
+            and source_name in self._layer_group_indices
+            for region_name, view in _hcu_flash_registration_views(
+                source_name, cache, self._layer_specs[source_name],
+                self._physical_blocks_per_logical_kv_block,
+                layout=getattr(self, "kv_cache_layout", None),
+            )
+        ]
+        for source_name, layer_name, cache in registration_views:
             layer_index = extract_layer_index(layer_name)
-            layer_spec = self._layer_specs.get(layer_name)
+            layer_spec = self._layer_specs.get(source_name)
             if layer_spec is None:
                 logger.debug(
                     "Skipping layer %s because no KV cache spec is present.",
@@ -2277,27 +2916,34 @@ class MooncakeConnectorWorker:
                     self.pcp_size,
                 )
                 continue
-            # v0.28 allocates logical [B, H, N, C] page views. K and V
+            # vLLM allocates logical [B, H, N, C] page views. K and V
             # are part of C, not an extra axis that can be split in half.
             # LBHNC keeps whole heads contiguous for heterogeneous TP copies.
             if not isinstance(cache, torch.Tensor) or cache.ndim != 4:
                 raise ValueError(
-                    "HCU Mooncake on vLLM 0.28 requires a [B, H, N, C] "
+                    "HCU Mooncake requires a [B, H, N, C] "
                     f"KV page tensor for {layer_name}."
                 )
             self._log_debug_cache_registration(layer_name, cache)
+            tensor_map = getattr(self, "_cache_tensors_by_region", None)
+            if tensor_map is None:
+                tensor_map = self._cache_tensors_by_region = {}
+            tensor_map[layer_name] = cache
             if cache.shape[0] <= 0:
                 raise ValueError(
                     f"KV cache {layer_name} must contain at least one block."
                 )
-            if not cache[0].is_contiguous():
+            if (
+                getattr(self, "kv_cache_layout", None) != "NHD"
+                and not cache[0].is_contiguous()
+            ):
                 raise ValueError(
                     "HCU Mooncake requires canonical contiguous [H, N, C] "
                     f"page contents; layer={layer_name}. Use KV cache layout LBHNC."
                 )
             base_addr = cache.data_ptr()
             block_len = cache.stride(0) * cache.element_size()
-            if isinstance(layer_spec, KpoolTailSpec):
+            if isinstance(layer_spec, getattr(kv_cache_interface, "KpoolTailSpec", ())):
                 # Match v0.28 Mooncake's raw-tail transfer payload.
                 kv_block_len = layer_spec.unpadded_page_size_bytes // 2
             elif isinstance(layer_spec, AttentionSpec):
@@ -2319,6 +2965,12 @@ class MooncakeConnectorWorker:
                             "Mooncake KV content must divide into kernel blocks."
                         )
                     kv_block_len = layer_spec.unpadded_page_size_bytes // ratio
+                    if source_name != layer_name:
+                        # Each HCU region contains only K or V, but its
+                        # block stride still spans the complete padded page.
+                        if kv_block_len % 2:
+                            raise ValueError("HCU Flash KV page payload must be even.")
+                        kv_block_len //= 2
                     if kv_block_len != cache[0].numel() * cache.element_size():
                         raise ValueError(
                             "Mooncake KV page shape does not match its spec."
@@ -2342,7 +2994,7 @@ class MooncakeConnectorWorker:
             self.kv_block_len_per_layer.append(kv_block_len)
             self.registered_layer_names.append(layer_name)
             self.registered_layer_indices.append(layer_index)
-            self.registered_group_indices.append(self._layer_group_indices[layer_name])
+            self.registered_group_indices.append(self._layer_group_indices[source_name])
             self.num_blocks_per_layer.append(cache.shape[0])
             storage = cache.untyped_storage()
             storage_addr = storage.data_ptr()
@@ -2369,6 +3021,34 @@ class MooncakeConnectorWorker:
         ret_value = self.engine.batch_register_memory(kv_data_ptrs, kv_data_lens)
         if ret_value != 0:
             raise RuntimeError("Mooncake batch memory registration failed.")
+
+        if (
+            not self.is_kv_consumer
+            and getattr(self, "kv_cache_layout", None) == "NHD"
+        ):
+            scratch_mb = int(
+                os.environ.get("VLLM_MOONCAKE_NHD_SCRATCH_MB", "16")
+            )
+            slot_bytes = max(scratch_mb, 1) << 20
+            scratch_bytes = slot_bytes * 4
+            first_cache = next(iter(kv_caches.values()))
+            self._nhd_scratch = torch.empty(
+                scratch_bytes,
+                dtype=torch.uint8,
+                device=first_cache.device,
+            )
+            ret_value = self.engine.batch_register_memory(
+                [int(self._nhd_scratch.data_ptr())], [scratch_bytes]
+            )
+            if ret_value != 0:
+                raise RuntimeError(
+                    "Mooncake NHD scratch memory registration failed."
+                )
+            logger.warning(
+                "Mooncake NHD gather scratch: %d MiB x4 slots registered on %s",
+                scratch_mb,
+                first_cache.device,
+            )
 
         self.device_kv_caches = kv_caches
         logger.debug(
@@ -2447,6 +3127,16 @@ class MooncakeConnectorWorker:
         finished_recving_reqs = recv_fut.result() if recv_fut else set()
         finished_sending_reqs = send_fut.result() if send_fut else set()
 
+        step5_state = getattr(self, "_step5_state", None)
+        if step5_state:
+            for req_id in finished_recving_reqs:
+                entry = step5_state.received.pop(req_id)
+                groups, tokens, tails = (
+                    entry["groups"], entry["tokens"], entry["tails"],
+                )
+                if any(groups):
+                    step5_state.restore(groups, tokens, tails)
+
         if finished_sending_reqs or finished_recving_reqs:
             logger.debug(
                 "Rank %s, get_finished: %s requests done sending "
@@ -2487,6 +3177,12 @@ class MooncakeConnectorWorker:
             registered_layer_indices=self.registered_layer_indices,
             registered_group_indices=self.registered_group_indices,
             num_blocks_per_layer=self.num_blocks_per_layer,
+            step5_pd_version=1 if getattr(self, "_step5_state", None) else 0,
+            step5_mtp_tokens=(getattr(self.vllm_config.speculative_config,
+                                      "num_speculative_tokens", 0) or 0)
+            if getattr(self, "_step5_state", None) else 0,
+            step5_prompt_tokens={key: value.step5_prompt_tokens for key, value in pull_metas.items()}
+            if getattr(self, "_step5_state", None) else {},
         )
 
         encoded_data = self._encoder.encode(metadata)
@@ -2553,6 +3249,27 @@ class MooncakeConnectorWorker:
 
         for req_id in dict.fromkeys((*ok_reqs, *err_reqs)):
             pull_meta = pull_metas[req_id]
+            step5_state = getattr(self, "_step5_state", None)
+            if step5_state:
+                tails = response.step5_tails.get(req_id)
+                if (tails is None and any(pull_meta.local_block_ids)) or pull_meta.pull_tasks_count < 1:
+                    self._kv_load_error = "Step5 P/D requires every matching TP/PP peer response."
+                    return
+                # A producer with PP>1 answers once per stage, each covering only
+                # its own layers, so the tails are unioned rather than replaced.
+                entry = step5_state.received.get(req_id)
+                if entry is None:
+                    step5_state.received[req_id] = entry = {
+                        "groups": pull_meta.local_block_ids,
+                        "tokens": pull_meta.step5_prompt_tokens,
+                        "tails": {},
+                    }
+                elif entry["tokens"] != pull_meta.step5_prompt_tokens:
+                    self._kv_load_error = (
+                        "Step5 P/D producer stages disagree on the prompt length."
+                    )
+                    return
+                entry["tails"].update(tails or {})
             # No race because we are in async loop.
             pull_meta.pull_tasks_count -= 1
             if pull_meta.pull_tasks_count == 0:
@@ -2610,6 +3327,12 @@ class MooncakeConnectorWorker:
                         remote_pcp_size,
                         remote_layer_split,
                     )
+                    # Plain PCP registers only the real sender (PCP rank 0;
+                    # the other ranks are dummy senders that never register),
+                    # so num_virtual already equals the producer's real TP
+                    # size there. Only DSA cache layer-split registers every
+                    # (tp, pcp) virtual rank, so only that case folds out
+                    # remote_pcp_size.
                     self._tp_size[remote_engine_id] = (
                         num_virtual // remote_pcp_size
                         if remote_layer_split
@@ -2637,6 +3360,23 @@ class MooncakeConnectorWorker:
         remote_pcp_size, remote_layer_split = self._remote_pcp_info.get(
             remote_engine_id, (1, False)
         )
+        # TP may differ from the producer (P=TP1 -> D=TP4); tp_ratio drives the
+        # slice planning. Step5 state (DSA tail) assumes its capture()/
+        # restore() tail-slot math runs against a single owning rank's local
+        # block table; plain PCP is fine because that rank is always PCP
+        # rank 0 (see validate_config() in step5_pd.py), but DSA cache
+        # layer-split's per-layer ownership model hasn't been analyzed
+        # against that math, so only that combination is still rejected here.
+        if (
+            getattr(self, "_step5_state", None)
+            and remote_pcp_size != 1
+            and remote_layer_split
+        ):
+            self._fail_pull_metas(
+                pull_metas,
+                "Step5 P/D does not support PCP with DSA cache layer-split.",
+            )
+            return
         if remote_pcp_size > 1:
             if not remote_layer_split:
                 virtual_ranks = [
@@ -2662,6 +3402,12 @@ class MooncakeConnectorWorker:
             worker_addrs.extend(pp_to_addr[pp_rank] for pp_rank in pp_ranks)
 
         count = len(worker_addrs)
+        # With producer PP>1 each consumer TP rank pulls from one producer stage
+        # per remote PP rank, so several peers are legitimate. Zero is still an
+        # error: the pairing found nothing to ask.
+        if getattr(self, "_step5_state", None) and count < 1:
+            self._fail_pull_metas(pull_metas, "Step5 P/D found no matching producer peer.")
+            return
         logger.debug(
             "Receiving Mooncake KV for engine %s from producer virtual TP "
             "ranks %s (pcp_size=%d, layer_split=%s) and PP ranks %s",
@@ -2726,6 +3472,9 @@ class MooncakeConnectorWorker:
                 send_meta = self.reqs_need_send[transfer_id]
                 send_meta.p_req_id = p_req_id
                 send_meta.local_block_ids = block_ids
+                if getattr(self, "_step5_state", None):
+                    send_meta.step5_tails = metadata.step5_tails[p_req_id]
+                    send_meta.step5_prompt_tokens = metadata.step5_prompt_tokens[p_req_id]
                 send_meta.expire_time = (
                     time.perf_counter() + envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
                 )
@@ -2753,6 +3502,22 @@ class MooncakeConnectorWorker:
                 assert not send_meta.ready.is_set()
 
     def start_load_kv(self, metadata: MooncakeConnectorMetadata):
+        step5_state = getattr(self, "_step5_state", None)
+        if step5_state and self.is_kv_producer and not self._pcp_dummy_sender:
+            # Snapshot on the model worker thread before new forwards can
+            # recycle the completed prefill's partial-region storage.
+            #
+            # Under plain PCP (self._pcp_dummy_sender is only ever true for
+            # that case), PCP rank 0 always owns the chunk containing the
+            # sequence's final token (pcp_manager.py rank_segments()), so it
+            # is the only rank whose local block table covers the tail
+            # position capture() looks up; the other ranks skip this exactly
+            # like they already skip sending their (here: dummy) KV blocks.
+            for req_id, (_, groups) in metadata.reqs_to_send.items():
+                if groups:
+                    metadata.step5_tails[req_id] = step5_state.capture(
+                        groups, metadata.step5_prompt_tokens[req_id],
+                    )
         if not self.is_kv_producer and metadata.reqs_to_recv:
             asyncio.run_coroutine_threadsafe(
                 self._start_load_kv(metadata.reqs_to_recv), self.receiver_loop
@@ -2795,12 +3560,17 @@ class MooncakeConnectorWorker:
             num_blocks_per_layer=num_blocks_per_layer,
         )
 
+    def _step5_replicated_regions(self) -> set[str]:
+        step5_state = getattr(self, "_step5_state", None)
+        return step5_state.replicated_regions if step5_state else set()
+
     def _get_sender_transfer_plan(
         self,
         local_kv_block_len: int,
         remote_kv_block_len: int,
         remote_tp_rank: int,
         remote_tp_size: int,
+        is_replicated_region: bool = False,
     ) -> tuple[bool, int, int, int]:
         return _compute_sender_transfer_plan(
             transfer_topo=self.transfer_topo,
@@ -2809,6 +3579,7 @@ class MooncakeConnectorWorker:
             local_kv_block_len=local_kv_block_len,
             remote_kv_block_len=remote_kv_block_len,
             producer_cache_replicated=self._producer_cache_is_replicated(),
+            is_replicated_region=is_replicated_region,
         )
 
     def _log_debug_cache_registration(

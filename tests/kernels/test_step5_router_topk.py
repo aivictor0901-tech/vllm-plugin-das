@@ -140,3 +140,44 @@ def test_router_rejects_topk_outside_expert_range_before_launch(topk, monkeypatc
         router_bias.router_bias_triton_func(
             DeviceInput(), object(), topk, renormalize=True
         )
+
+
+@pytest.mark.skipif(
+    not torch.version.hip or not torch.cuda.is_available(), reason="requires HCU"
+)
+@pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
+def test_router_nan_last_row_stays_within_352_experts(index_dtype):
+    from vllm_hcu.ops.step5.router_bias import router_bias_topk_kernel
+
+    # The Step5 decode graph gathers 4 ranks of 16 rows with 352 experts.
+    # The last row has no successor to absorb a misdirected gather at ID 352.
+    rows, experts, topk = 64, 352, 8
+    generator = torch.Generator(device="cuda").manual_seed(101)
+    buf = torch.randn((rows + 1, experts), generator=generator, device="cuda",
+                      dtype=torch.float32)
+    logits = buf[:rows]
+    bias = torch.randn(experts, generator=generator, device="cuda",
+                       dtype=torch.float32) * 0.1
+    weights = torch.empty((rows, topk), device="cuda", dtype=torch.float32)
+    ids = torch.empty_like(weights, dtype=index_dtype)
+    logits[-8:] = float("nan")
+    logits[2, 1::2] = float("nan")
+    good = ~logits.isnan().any(1)
+    probs = logits[good].sigmoid()
+    expected_ids = (probs + bias).topk(topk, dim=1).indices
+    expected = probs.gather(1, expected_ids)
+    expected = expected / expected.sum(1, keepdim=True) * 3.0
+
+    for check_nan in (True, False):
+        router_bias_topk_kernel.fn[(rows,)](
+            logits, bias, weights, ids, experts, topk,
+            E=experts, TOPK=topk, RENORM=True, CHECK_NAN=check_nan,
+            BLOCK_E=512, ROUTED_SCALING_FACTOR=3.0, NAN_ROW_I_OUT=0,
+            num_warps=1, num_stages=4,
+        )
+        assert ((0 <= ids) & (ids < experts)).all()
+        assert torch.equal(ids[good].long(), expected_ids)
+        torch.testing.assert_close(weights[good], expected, atol=1e-6, rtol=5e-5)
+        if check_nan:
+            assert not weights[~good].any()
+            assert not ids[~good].any()

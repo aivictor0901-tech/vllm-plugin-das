@@ -92,6 +92,10 @@ def activate(context: ExtensionContext):
         raise Step5ConfigError(
             "Step5 config requires the epoch-zero vLLM 0.33 release line"
         )
+    if os.environ.get("HCU_STEP5_PD") == "1":
+        from .step5_pd import register
+        register()
+
     with _lock:
         if _failure is not None:
             _fatal(_failure)
