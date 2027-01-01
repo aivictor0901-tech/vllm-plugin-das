@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Register standalone Step5 draft configs through public Transformers APIs.
+"""Register the Step5 draft config and the selected model runtime.
 
 Discovery imports no framework. Adapter calls activation before model-config
 construction; its platform/general entry points remain the sole host owners.
-This capability describes configuration parsing, not model execution.
+Model execution is opt-in. Configuration-only discovery stays lightweight.
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ from packaging.version import InvalidVersion, Version
 
 
 CAPABILITY = "step5-standalone-mtp-config"
+_MODEL = "step5-model"
 _lock = RLock()
 _publication = None
 _failure = None
@@ -45,10 +46,20 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_after_fork_child)
 
 
+def _runtime():
+    # An explicit Adapter request takes precedence over an inherited PD flag.
+    required = os.getenv("HCU_ADAPTER_VLLM_REQUIRED_CAPABILITIES", "")
+    if _MODEL in (name.strip() for name in required.split(",")):
+        return _MODEL
+    return "pd" if os.getenv("HCU_STEP5_PD") == "1" else None
+
+
 def _owned():
-    _, mapping, cls = _publication
+    _, mapping, cls, runtime, owns_models = _publication
     return (
-        mapping["step5_mtp"] is cls
+        runtime == _runtime()
+        and (owns_models is None or owns_models())
+        and mapping["step5_mtp"] is cls
         and cls.model_type == "step5_mtp"
         and import_module("transformers").CONFIG_MAPPING is mapping
         and import_module("hcu_vllm_das.step5_config").Step5MTPConfig is cls
@@ -92,9 +103,11 @@ def activate(context: ExtensionContext):
         raise Step5ConfigError(
             "Step5 config requires the epoch-zero vLLM 0.33 release line"
         )
-    if os.environ.get("HCU_STEP5_PD") == "1":
-        from .step5_pd import register
-        register()
+    runtime = _runtime()
+    if (runtime == _MODEL) != (_MODEL in context.requested_capabilities):
+        raise Step5ConfigError("Step5 model selection and Adapter environment disagree")
+    if runtime == _MODEL and version.public != "0.33.0":
+        raise Step5ConfigError("Step5 execution requires vLLM 0.33.0")
 
     with _lock:
         if _failure is not None:
@@ -125,21 +138,29 @@ def activate(context: ExtensionContext):
             if _failure is not None:
                 _fatal(_failure)
             try:
+                owns_models = None
+                if runtime is not None:
+                    from .step5_pd import register
+
+                    owns_models = register(use_adapter=runtime == _MODEL)
                 transformers.AutoConfig.register("step5_mtp", cls)
-                _publication = (os.getpid(), mapping, cls)
+                _publication = (os.getpid(), mapping, cls, runtime, owns_models)
                 check_health()
             except BaseException:
-                _fatal("Step5 config registration commit failed; use a fresh process")
+                _fatal("Step5 registration commit failed; use a fresh process")
         finally:
             _publishing = False
 
 
 def extension_spec() -> ExtensionSpec:
+    capabilities = {CAPABILITY}
+    if _runtime() == _MODEL:
+        capabilities.add(_MODEL)
     return ExtensionSpec(
         name="das-hcu-step5-config",
         api_version=1,
         priority=70,
-        capabilities=frozenset({CAPABILITY}),
+        capabilities=frozenset(capabilities),
         activate=activate,
         check_health=check_health,
     )
